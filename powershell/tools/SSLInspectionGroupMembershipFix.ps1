@@ -1,6 +1,6 @@
 # ============================================================================
 # NAME: AUTOMATION - AD SSL Inspection OU Discovery
-# AUTHORED BY:
+# AUTHORED BY: Cogan Goldwater
 # TYPE: Diagnostic - Read Only
 # SCOPE: Active Directory - Domain Controller
 # VARIABLES: None
