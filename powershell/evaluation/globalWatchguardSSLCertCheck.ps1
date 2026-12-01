@@ -33,7 +33,8 @@
 #   opServiceAccountToken. Retrieves WatchGuard read-only credentials
 #   and the authoritative configured certificate PFX.
 #
-#   Parses the PFX and requires exactly three unique certificates,
+#   Parses the PFX and requires exactly three unique deployable
+#   certificates after excluding self-issued CA trust anchors,
 #   including one certificate with a private key.
 #
 #   Audits:
@@ -1040,6 +1041,41 @@ try {
             Normalize-Fingerprint $Certificate.Thumbprint
 
         if (-not $Seen.Add($Normalized)) {
+            continue
+        }
+
+        # A PFX can contain its self-issued CA trust anchor in addition to
+        # the leaf and chain certificates. That trust anchor is not one of
+        # the three WatchGuard source certificates. Retain cross-signed CAs.
+        $IsSelfIssuedCA = $false
+        if (
+            -not $Certificate.HasPrivateKey -and
+            [string]$Certificate.Subject -eq [string]$Certificate.Issuer
+        ) {
+            $BasicConstraintsExtension = @(
+                $Certificate.Extensions |
+                    Where-Object {
+                        $_.Oid.Value -eq '2.5.29.19'
+                    }
+            ) | Select-Object -First 1
+
+            if ($null -ne $BasicConstraintsExtension) {
+                $BasicConstraints =
+                    [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new(
+                        $BasicConstraintsExtension,
+                        [bool]$BasicConstraintsExtension.Critical
+                    )
+
+                $IsSelfIssuedCA = [bool]$BasicConstraints.CertificateAuthority
+            }
+        }
+
+        if ($IsSelfIssuedCA) {
+            Write-Log (
+                'PFX_TRUST_ANCHOR_EXCLUDED | Fingerprint={0} Subject={1}' -f
+                (Format-Fingerprint $Normalized),
+                (Convert-SafeOutput $Certificate.Subject)
+            )
             continue
         }
 
