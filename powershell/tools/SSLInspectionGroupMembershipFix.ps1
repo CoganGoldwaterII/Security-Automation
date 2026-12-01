@@ -1,60 +1,158 @@
 # ============================================================================
-# NAME: AUTOMATION - AD SSL Inspection OU Discovery
+# NAME: AUTOMATION - AD SSL Inspection Group Membership
 # AUTHORED BY: Cogan Goldwater
-# TYPE: Diagnostic - Read Only
-# SCOPE: Active Directory - Domain Controller
+# TYPE: AUTOMATION
+# SCOPE: Active Directory - Writable Domain Controller
 # VARIABLES: None
-# OUTPUT TOKENS: NO_ACTION, ERROR
-# CUSTOM FIELDS: None
-# LOGGING PATH: C:\MME\AutoLogs\AD_SSL_Inspection_OU_Discovery.log
-# DESCRIPTION: Inventories AD organizational units and containers, identifies
-#              default and custom Users locations, discovers the SSL Inspection
-#              group and its parent, and reports user and Domain Users counts.
-#              No Active Directory objects or memberships are modified.
+# OUTPUT TOKENS: RESULT, NO_ACTION, ERROR
+# CUSTOM FIELDS: remediationSummary (Read/Write), lastRemediationDate (Write)
+# LOGGING PATH: C:\MME\AutoLogs\AD_SSL_Inspection.log
+# DESCRIPTION: Adds missing Domain Users directly located in custom Users
+#              OUs or containers within the existing SSL Inspection group parent
+#              structure. Excludes the original domain-root CN=Users. Requires
+#              an unambiguous group and qualifying location before any AD write.
+#              Verifies membership and updates the ledger after verified changes.
+#              No group creation, account removal, or service-account heuristics.
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 
-$ScriptBuild = '2026.12.01-v1'
+$ScriptBuild = '2026.12.01-v4'
 $LogDirectory = 'C:\MME\AutoLogs'
-$LogPath = Join-Path $LogDirectory 'AD_SSL_Inspection_OU_Discovery.log'
-
-$DomainName = 'Unknown'
+$LogPath = Join-Path $LogDirectory 'AD_SSL_Inspection.log'
 $GroupName = 'SSL Inspection'
 
+$DomainName = 'Unknown'
+$GroupCreated = $false
+$UsersTotal = 0
+$EligibleUsers = 0
+$ExcludedUsers = 0
+$CustomUsersLocations = 0
+$AnchoredLocations = 0
+$AlreadyMembers = 0
+$Added = 0
+$Failed = 0
+$Missing = 0
+
 $ResultToken = 'ERROR'
-$ResultMessage = 'Discovery did not complete.'
+$ResultMessage = 'Automation did not complete.'
+$LedgerMessage = ''
 
 # ============================================================================
 # LOGGING
 # ============================================================================
 
 function Write-Log {
-    param([string]$Message)
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message,
+
+        [ValidateSet('INFO', 'WARN', 'ERROR')]
+        [string]$Level = 'INFO'
+    )
 
     $Timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $Message = ($Message -replace '[\r\n]+', ' ').Trim()
 
     Add-Content -LiteralPath $LogPath `
-        -Value "$Timestamp | $Message" `
+        -Value "$Timestamp | $Level | $Message" `
         -Encoding UTF8
 }
 
 # ============================================================================
-# FINALIZATION
+# REMEDIATION LEDGER
+# ============================================================================
+
+function Update-RemediationLedger {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message
+    )
+
+    $Now = Get-Date
+    $Date = $Now.ToString('yyyy-MM-dd')
+    $IsoTimestamp = $Now.ToUniversalTime().ToString('o')
+    $Message = ($Message -replace '[\r\n|]+', ' ').Trim()
+    $Entry = "$Date | $Message"
+
+    $MaxLines = 60
+    $MaxCharacters = 4000
+
+    if ($Entry.Length -gt $MaxCharacters) {
+        throw 'Remediation ledger entry exceeds character limit.'
+    }
+
+    $Existing = Ninja-Property-Get remediationSummary
+
+    $Lines = @(
+        [string]$Existing -split '\r\n|\n|\r' |
+            ForEach-Object { $_.Trim() } |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_)
+            }
+    )
+
+    # Preserve existing entries and append only when not already present.
+    if ($Lines -notcontains $Entry) {
+        $Lines += $Entry
+    }
+
+    # Enforce line limit.
+    $Lines = @(
+        $Lines | Select-Object -Last $MaxLines
+    )
+
+    # Enforce character limit without splitting entries.
+    while (($Lines -join "`r`n").Length -gt $MaxCharacters) {
+        $Lines = @(
+            $Lines | Select-Object -Skip 1
+        )
+    }
+
+    $UpdatedSummary = $Lines -join "`r`n"
+
+    Ninja-Property-Set remediationSummary $UpdatedSummary |
+        Out-Null
+
+    Ninja-Property-Set lastRemediationDate $IsoTimestamp |
+        Out-Null
+}
+
+# ============================================================================
+# FINALIZATION HELPER
 # ============================================================================
 
 function Finish {
     param(
-        [ValidateSet('NO_ACTION', 'ERROR')]
+        [Parameter(Mandatory)]
+        [ValidateSet('RESULT', 'NO_ACTION', 'ERROR')]
         [string]$Token,
 
-        [string]$Message
+        [Parameter(Mandatory)]
+        [string]$Message,
+
+        [string]$LedgerMessage = ''
     )
 
     $Message = ($Message -replace '[\r\n|]+', ' ').Trim()
+
+    # Only verified, actual remediation can update the ledger.
+    if ($Token -eq 'RESULT') {
+        try {
+            Update-RemediationLedger -Message $LedgerMessage
+            Write-Log 'Remediation ledger updated.'
+        }
+        catch {
+            $Token = 'ERROR'
+            $Message = "$Message LedgerUpdate=Failed"
+            try {
+                Write-Log "Remediation ledger update or logging failed: $($_.Exception.Message)" 'ERROR'
+            }
+            catch {}
+        }
+    }
 
     try {
         Write-Log "$Token | $Message"
@@ -68,36 +166,24 @@ function Finish {
 }
 
 # ============================================================================
-# DISTINGUISHED NAME HELPER
-# ============================================================================
-
-function Get-ParentDN {
-    param([string]$DistinguishedName)
-
-    # Handle escaped characters, including commas in object names.
-    if ($DistinguishedName -match '^(?:\\.|[^\\,])+,(.+)$') {
-        return $Matches[1]
-    }
-
-    throw "Unable to determine parent DN: $DistinguishedName"
-}
-
-# ============================================================================
 # MAIN
 # ============================================================================
 
 try {
 
     New-Item -Path $LogDirectory `
-        -ItemType Directory -Force | Out-Null
+        -ItemType Directory `
+        -Force |
+        Out-Null
 
-    Write-Log "START | Build=$ScriptBuild Mode=READ_ONLY"
+    Write-Log "Automation started. Build=$ScriptBuild"
+    Write-Log "Execution identity: $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+
+    # ========================================================================
+    # DISCOVER ACTIVE DIRECTORY
+    # ========================================================================
 
     Import-Module ActiveDirectory -ErrorAction Stop
-
-    # ========================================================================
-    # DISCOVER DOMAIN
-    # ========================================================================
 
     $Domain = Get-ADDomain -Current LocalComputer
     $DomainName = $Domain.DNSRoot
@@ -113,72 +199,12 @@ try {
         -Identity $DomainName `
         -Server $Server
 
-    $DomainDN = $Domain.DistinguishedName
-
-    $OriginalUsersDN = "CN=Users,$DomainDN"
-    $ConfiguredUsersDN = $Domain.UsersContainer
-
-    Write-Log "DOMAIN | $DomainName"
-    Write-Log "DC | $Server"
-    Write-Log "ORIGINAL_USERS | $OriginalUsersDN"
-    Write-Log "CONFIGURED_USERS | $ConfiguredUsersDN"
-
-    $Redirected = $OriginalUsersDN -ne $ConfiguredUsersDN
-
-    Write-Log "DEFAULT_USERS_REDIRECTED | $Redirected"
+    Write-Log "Domain discovered: $DomainName"
+    Write-Log "Writable domain controller: $Server"
+    Write-Log "Default Users container: $($Domain.UsersContainer)"
 
     # ========================================================================
-    # DISCOVER SSL INSPECTION GROUP
-    # ========================================================================
-
-    $SSLGroups = @(
-        Get-ADGroup `
-            -Filter { Name -eq $GroupName } `
-            -SearchBase $DomainDN `
-            -Server $Server
-    )
-
-    $GroupStatus = 'NOT_FOUND'
-    $GroupParent = $null
-    $AnchorStatus = 'UNAVAILABLE'
-
-    if ($SSLGroups.Count -eq 1) {
-
-        $GroupStatus = 'FOUND'
-
-        $GroupParent = Get-ParentDN `
-            $SSLGroups[0].DistinguishedName
-
-        Write-Log "SSL_GROUP | $($SSLGroups[0].DistinguishedName)"
-        Write-Log "SSL_GROUP_PARENT | $GroupParent"
-
-        if ($GroupParent -eq $OriginalUsersDN) {
-            $AnchorStatus = 'DEFAULT_CONTAINER'
-        }
-        elseif ($GroupParent -eq $DomainDN) {
-            $AnchorStatus = 'DOMAIN_ROOT'
-        }
-        else {
-            $AnchorStatus = 'CUSTOM_PARENT'
-        }
-    }
-    elseif ($SSLGroups.Count -gt 1) {
-
-        $GroupStatus = 'AMBIGUOUS'
-
-        foreach ($Group in $SSLGroups) {
-            Write-Log "WARN | Duplicate SSL group: $($Group.DistinguishedName)"
-        }
-    }
-    else {
-
-        Write-Log 'SSL_GROUP | NOT_FOUND'
-    }
-
-    Write-Log "ANCHOR_STATUS | $AnchorStatus"
-
-    # ========================================================================
-    # DISCOVER DOMAIN USERS
+    # IDENTIFY DOMAIN USERS
     # ========================================================================
 
     $DomainUsersSID = "$($Domain.DomainSID.Value)-513"
@@ -187,7 +213,26 @@ try {
         -Identity $DomainUsersSID `
         -Server $Server
 
-    $DomainUsers = @{}
+    Write-Log "Source group: $($DomainUsersGroup.DistinguishedName)"
+
+    # ========================================================================
+    # ENUMERATE DOMAIN USERS
+    # ========================================================================
+
+    $SourceMembers = @{}
+
+    $PrimaryMembers = @(
+        Get-ADUser `
+            -LDAPFilter '(primaryGroupID=513)' `
+            -SearchBase $Domain.DistinguishedName `
+            -Server $Server
+    )
+
+    foreach ($User in $PrimaryMembers) {
+        $SourceMembers[$User.SID.Value] = $User
+    }
+
+    Write-Log "Primary group members: $($PrimaryMembers.Count)"
 
     $ExplicitMembers = @(
         Get-ADGroupMember `
@@ -197,195 +242,250 @@ try {
             Where-Object { $_.ObjectClass -eq 'user' }
     )
 
-    foreach ($Member in $ExplicitMembers) {
-        $DomainUsers[$Member.SID.Value] = $true
+    foreach ($User in $ExplicitMembers) {
+        $SourceMembers[$User.SID.Value] = $User
     }
 
+    Write-Log "Explicit and nested members: $($ExplicitMembers.Count)"
+
+    $UsersTotal = $SourceMembers.Count
+
+    Write-Log "Unique Domain Users: $UsersTotal"
+
     # ========================================================================
-    # INVENTORY USER ACCOUNTS
+    # DISCOVER SSL INSPECTION GROUP
     # ========================================================================
 
-    $AllUsers = @(
-        Get-ADUser `
-            -Filter * `
-            -Properties primaryGroupID `
-            -SearchBase $DomainDN `
+    $Groups = @(
+        Get-ADGroup `
+            -Filter { Name -eq $GroupName } `
+            -SearchBase $Domain.DistinguishedName `
             -Server $Server
     )
 
-    $UserCounts = @{}
-    $DomainUserCounts = @{}
-
-    foreach ($User in $AllUsers) {
-
-        $Parent = Get-ParentDN $User.DistinguishedName
-
-        if (-not $UserCounts.ContainsKey($Parent)) {
-            $UserCounts[$Parent] = 0
-        }
-
-        $UserCounts[$Parent]++
-
-        if ($User.primaryGroupID -eq 513) {
-            $DomainUsers[$User.SID.Value] = $true
-        }
-
-        if ($DomainUsers.ContainsKey($User.SID.Value)) {
-
-            if (-not $DomainUserCounts.ContainsKey($Parent)) {
-                $DomainUserCounts[$Parent] = 0
-            }
-
-            $DomainUserCounts[$Parent]++
-        }
+    if ($Groups.Count -gt 1) {
+        throw "Multiple groups named '$GroupName' exist. Destination is ambiguous."
     }
 
-    Write-Log "TOTAL_USERS | $($AllUsers.Count)"
-
     # ========================================================================
-    # INVENTORY ORGANIZATIONAL UNITS AND CONTAINERS
+    # RESOLVE CUSTOM USERS LOCATIONS BEFORE ANY AD WRITE
     # ========================================================================
 
-    $Locations = @(
+    $DomainDN = $Domain.DistinguishedName
+    $OriginalUsersDN = "CN=Users,$DomainDN"
+
+    Write-Log "Original Windows Users container: $OriginalUsersDN"
+    Write-Log "Configured default Users location: $($Domain.UsersContainer)"
+
+    $UsersLocations = @(
         Get-ADObject `
-            -LDAPFilter '(|(objectClass=organizationalUnit)(objectClass=container))' `
+            -LDAPFilter '(&(name=Users)(|(objectClass=organizationalUnit)(objectClass=container)))' `
             -SearchBase $DomainDN `
             -SearchScope Subtree `
-            -Server $Server |
-            Sort-Object DistinguishedName
+            -Server $Server
     )
 
-    $CustomUsersLocations = 0
-    $AnchoredLocations = 0
-    $CandidateDomainUsers = 0
-    $OriginalUsersFound = $false
-    $InventoriedLocations = @{}
-
-    foreach ($Location in $Locations) {
-
-        $DN = $Location.DistinguishedName
-        $InventoriedLocations[$DN] = $true
-
-        $Users = 0
-        $Members = 0
-
-        if ($UserCounts.ContainsKey($DN)) {
-            $Users = $UserCounts[$DN]
+    $CustomLocations = @(
+        $UsersLocations | Where-Object {
+            $_.DistinguishedName -ne $OriginalUsersDN
         }
+    )
+    $CustomUsersLocations = $CustomLocations.Count
 
-        if ($DomainUserCounts.ContainsKey($DN)) {
-            $Members = $DomainUserCounts[$DN]
-        }
-
-        $Classification = 'OTHER_LOCATION'
-        $WithinAnchor = $false
-
-        if ($AnchorStatus -eq 'CUSTOM_PARENT') {
-
-            $WithinAnchor = (
-                $DN -eq $GroupParent -or
-                $DN.EndsWith(
-                    ",$GroupParent",
-                    [System.StringComparison]::OrdinalIgnoreCase
-                )
-            )
-        }
-
-        if ($DN -eq $OriginalUsersDN) {
-
-            $Classification = 'DEFAULT_USERS'
-            $OriginalUsersFound = $true
-
-        }
-        elseif ($Location.Name -eq 'Users') {
-
-            $Classification = 'CUSTOM_USERS_CANDIDATE'
-            $CustomUsersLocations++
-            $CandidateDomainUsers += $Members
-
-            if ($WithinAnchor) {
-                $AnchoredLocations++
-            }
-        }
-
-        $IsConfiguredDefault = $DN -eq $ConfiguredUsersDN
-
-        Write-Log (
-            "LOCATION | Class=$($Location.ObjectClass) | " +
-            "Classification=$Classification | " +
-            "Users=$Users | DomainUsers=$Members | " +
-            "WithinSSLGroupParent=$WithinAnchor | " +
-            "ConfiguredDefault=$IsConfiguredDefault | DN=$DN"
-        )
+    foreach ($Location in $CustomLocations) {
+        Write-Log "Custom Users candidate: $($Location.DistinguishedName)"
     }
-
-    # Report user locations outside the OU/container inventory.
-
-    foreach ($DN in ($UserCounts.Keys | Sort-Object)) {
-
-        if (-not $InventoriedLocations.ContainsKey($DN)) {
-
-            $Members = 0
-
-            if ($DomainUserCounts.ContainsKey($DN)) {
-                $Members = $DomainUserCounts[$DN]
-            }
-
-            Write-Log (
-                "OTHER_USER_PARENT | Users=$($UserCounts[$DN]) | " +
-                "DomainUsers=$Members | DN=$DN"
-            )
-        }
-    }
-
-    # ========================================================================
-    # DETERMINE DISCOVERY RESULT
-    # ========================================================================
 
     if ($CustomUsersLocations -eq 0) {
+        if (@($UsersLocations | Where-Object { $_.DistinguishedName -eq $OriginalUsersDN }).Count -gt 0) {
+            throw 'Discovery=DEFAULT_ONLY No custom Users OU or container found; only the original Windows Users container was found. No AD changes performed.'
+        }
+        throw 'Discovery=NO_USERS_LOCATION_FOUND No Users OU or container found by name. No AD changes performed.'
+    }
 
-        if ($OriginalUsersFound) {
+    if ($Groups.Count -eq 0) {
+        throw "Discovery=CUSTOM_USERS_UNANCHORED Required AD group '$GroupName' not found; client structure cannot be confirmed. No AD changes performed."
+    }
 
-            $Discovery = 'DEFAULT_ONLY'
+    $SSLGroup = $Groups[0]
+    Write-Log "Existing group found: $($SSLGroup.DistinguishedName)"
 
-            Write-Log 'DISCOVERY | No custom Users OU or container found. Only the original default Users container was identified by name.'
+    # Extract parent DN, respecting escaped commas in the group name.
+    if ($SSLGroup.DistinguishedName -notmatch '^(?:\\.|[^\\,])+,(.+)$') {
+        throw 'Unable to determine SSL Inspection group parent DN.'
+    }
+    $GroupParent = $Matches[1]
+    Write-Log "SSL Inspection group parent: $GroupParent"
+
+    if ($GroupParent -eq $DomainDN -or
+        $GroupParent -eq $OriginalUsersDN -or
+        $GroupParent.EndsWith(",$OriginalUsersDN", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Discovery=CUSTOM_USERS_UNANCHORED SSL Inspection is in the domain root or original Windows Users structure. No AD changes performed.'
+    }
+
+    # Search the actual group parent subtree, rather than matching DN suffixes.
+    $EligibleLocations = @(
+        Get-ADObject `
+            -LDAPFilter '(&(name=Users)(|(objectClass=organizationalUnit)(objectClass=container)))' `
+            -SearchBase $GroupParent `
+            -SearchScope Subtree `
+            -Server $Server |
+            Where-Object { $_.DistinguishedName -ne $OriginalUsersDN }
+    )
+    $AnchoredLocations = $EligibleLocations.Count
+
+    if ($AnchoredLocations -eq 0) {
+        throw 'Discovery=CUSTOM_USERS_UNANCHORED No custom Users OU or container found within the SSL Inspection group parent structure. No AD changes performed.'
+    }
+
+    # Intersect directly placed AD users with the established Domain Users set.
+    $EligibleMembers = @{}
+    foreach ($Location in $EligibleLocations) {
+        Write-Log "Qualifying Users location: $($Location.DistinguishedName)"
+
+        $LocationUsers = @(
+            Get-ADUser -Filter * `
+                -SearchBase $Location.DistinguishedName `
+                -SearchScope OneLevel `
+                -Server $Server
+        )
+
+        foreach ($User in $LocationUsers) {
+            if ($SourceMembers.ContainsKey($User.SID.Value)) {
+                $EligibleMembers[$User.SID.Value] = $User
+            }
+        }
+    }
+
+    $EligibleUsers = $EligibleMembers.Count
+    $ExcludedUsers = $UsersTotal - $EligibleUsers
+    Write-Log "OU eligibility: DomainUsers=$UsersTotal EligibleUsers=$EligibleUsers ExcludedUsers=$ExcludedUsers AnchoredLocations=$AnchoredLocations"
+
+    foreach ($User in $SourceMembers.Values) {
+        if (-not $EligibleMembers.ContainsKey($User.SID.Value)) {
+            Write-Log "Excluded by location: $($User.SamAccountName) DN=$($User.DistinguishedName)"
+        }
+    }
+
+    # ========================================================================
+    # ENUMERATE EXISTING MEMBERSHIP
+    # ========================================================================
+
+    $ExistingMembers = @{}
+
+    Get-ADGroupMember `
+        -Identity $SSLGroup.DistinguishedName `
+        -Server $Server |
+        ForEach-Object {
+            $ExistingMembers[$_.SID.Value] = $true
+        }
+
+    Write-Log "Existing destination members: $($ExistingMembers.Count)"
+
+    # ========================================================================
+    # ADD MISSING DOMAIN USERS
+    # ========================================================================
+
+    foreach ($User in $EligibleMembers.Values) {
+
+        $UserSID = $User.SID.Value
+
+        if ($ExistingMembers.ContainsKey($UserSID)) {
+
+            $AlreadyMembers++
+            continue
+        }
+
+        try {
+
+            Add-ADGroupMember `
+                -Identity $SSLGroup.DistinguishedName `
+                -Members $User.DistinguishedName `
+                -Server $Server `
+                -Confirm:$false
+
+            $Added++
+
+            Write-Log "Added user: $($User.SamAccountName)"
 
         }
-        else {
+        catch {
 
-            $Discovery = 'NO_USERS_LOCATION_FOUND'
+            $Failed++
 
-            Write-Log 'DISCOVERY | No Users OU or container found by name.'
+            Write-Log `
+                "Failed to add user $($User.SamAccountName): $($_.Exception.Message)" `
+                'ERROR'
         }
+    }
+
+    Write-Log "Membership additions completed. Added=$Added Failed=$Failed"
+
+    # ========================================================================
+    # VERIFY RESULTING MEMBERSHIP
+    # ========================================================================
+
+    $VerifiedMembers = @{}
+
+    Get-ADGroupMember `
+        -Identity $SSLGroup.DistinguishedName `
+        -Server $Server |
+        ForEach-Object {
+            $VerifiedMembers[$_.SID.Value] = $true
+        }
+
+    foreach ($User in $EligibleMembers.Values) {
+
+        if (-not $VerifiedMembers.ContainsKey($User.SID.Value)) {
+
+            $Missing++
+
+            Write-Log `
+                "Membership verification failed: $($User.SamAccountName)" `
+                'ERROR'
+        }
+    }
+
+    Write-Log "Membership verification completed. Missing=$Missing"
+
+    # ========================================================================
+    # DETERMINE RESULT
+    # ========================================================================
+
+    $ResultMessage = (
+        "Domain=$DomainName " +
+        "GroupCreated=$GroupCreated " +
+        "DomainUsers=$UsersTotal " +
+        "EligibleUsers=$EligibleUsers ExcludedUsers=$ExcludedUsers " +
+        "CustomUsersLocations=$CustomUsersLocations AnchoredLocations=$AnchoredLocations " +
+        "AlreadyMembers=$AlreadyMembers " +
+        "Added=$Added " +
+        "Failed=$Failed " +
+        "Missing=$Missing"
+    )
+
+    if ($Failed -gt 0 -or $Missing -gt 0) {
+
+        $ResultToken = 'ERROR'
+
+        Write-Log 'Remediation failed or could not be fully verified.' 'ERROR'
 
     }
-    elseif ($AnchoredLocations -gt 0) {
+    elseif ($GroupCreated -or $Added -gt 0) {
 
-        $Discovery = 'CUSTOM_USERS_ANCHORED'
+        Write-Log 'Remediation successfully verified.'
 
-        Write-Log 'DISCOVERY | Custom Users locations found within the SSL Inspection group parent structure.'
+        $LedgerMessage = "SSL Inspection: Domain=$DomainName GroupCreated=$GroupCreated UsersAdded=$Added"
+
+        $ResultToken = 'RESULT'
 
     }
     else {
 
-        $Discovery = 'CUSTOM_USERS_UNANCHORED'
+        $ResultToken = 'NO_ACTION'
 
-        Write-Log 'DISCOVERY | Custom Users locations found but not associated with an SSL Inspection group parent.'
+        Write-Log 'No missing eligible users found.'
     }
-
-    $ResultToken = 'NO_ACTION'
-
-    $ResultMessage = (
-        "Discovery=$Discovery " +
-        "Domain=$DomainName " +
-        "SSLGroup=$GroupStatus " +
-        "Anchor=$AnchorStatus " +
-        "CustomUsersLocations=$CustomUsersLocations " +
-        "AnchoredLocations=$AnchoredLocations " +
-        "CandidateDomainUsers=$CandidateDomainUsers " +
-        "Redirected=$Redirected " +
-        "Mode=READ_ONLY"
-    )
 
 }
 catch {
@@ -396,12 +496,31 @@ catch {
         $_.Exception.Message -replace '[\r\n|]+', ' '
     ).Trim()
 
-    $ResultMessage = "Domain=$DomainName Error=$ErrorMessage"
+    $ResultMessage = (
+        "Domain=$DomainName " +
+        "GroupCreated=$GroupCreated " +
+        "DomainUsers=$UsersTotal " +
+        "EligibleUsers=$EligibleUsers ExcludedUsers=$ExcludedUsers " +
+        "CustomUsersLocations=$CustomUsersLocations AnchoredLocations=$AnchoredLocations " +
+        "AlreadyMembers=$AlreadyMembers " +
+        "Added=$Added " +
+        "Failed=$Failed " +
+        "Missing=$Missing " +
+        "Error=$ErrorMessage"
+    )
 
+    try {
+        Write-Log $ResultMessage 'ERROR'
+    }
+    catch {}
 }
-finally {
 
-    Finish -Token $ResultToken -Message $ResultMessage
+# ============================================================================
+# FINALIZATION
+# ============================================================================
+
+finally {
+    Finish -Token $ResultToken -Message $ResultMessage -LedgerMessage $LedgerMessage
 }
 
 exit 0
