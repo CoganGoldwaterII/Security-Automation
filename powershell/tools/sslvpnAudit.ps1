@@ -17,9 +17,6 @@
 #              No changes. Always exits 0.
 # ============================================================================
 
-[CmdletBinding()]
-param()
-
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
