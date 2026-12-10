@@ -7,10 +7,10 @@
 # OUTPUT TOKENS: RESULT | NO_ACTION | ERROR; exit 0
 # CUSTOM FIELDS: lastRemediationDate (overwrite); remediationSummary (append)
 # LOGGING PATH: C:\MME\AutoLogs\ASPNet_Security_Patching.log
-# DESCRIPTION: Fixed Microsoft MSU URLs, sequential WUSA installation, version verification.
+# DESCRIPTION: Fixed Microsoft MSU URLs, sequential WUSA installation, installer outcome reporting.
 # No IIS changes, key rotation, automatic reboot or unrelated updates.
 # ============================================================================
-$ScriptBuild='2026.12.10-Patching-v12-MSU-PILOT'
+$ScriptBuild='2026.12.10-Patching-v13-MSU-PILOT'
 $RecoveryCaseId='NemesIIS-2026-12'
 $LogPath='C:\MME\AutoLogs\ASPNet_Security_Patching.log'
 $ErrorActionPreference='Stop'
@@ -135,13 +135,13 @@ function Install-StaticPackage {
         }
         $p.Refresh()
         Write-Log 'INFO' "WUSA finished KB=$($Package.KB) ExitCode=$($p.ExitCode) ElapsedSeconds=$([int]$timer.Elapsed.TotalSeconds)"
-        if ($p.ExitCode -notin @(0,3010,2359302)) { throw "MME_CHECK: WUSA failed with exit code $($p.ExitCode)." }
+        if ($p.ExitCode -notin @(0,3010,2359302,-2145124329)) { throw "MME_CHECK: WUSA failed with exit code $($p.ExitCode)." }
         return [pscustomobject]@{KB=$Package.KB; ExitCode=$p.ExitCode; Reboot=($p.ExitCode -eq 3010)}
     } finally { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 }
 function Update-RemediationLedger {
     $now = [DateTime]::UtcNow.ToString('o')
-    $ledgerEntry = "$now - ASP.NET security patching: applicable OS and .NET security thresholds verified ($RecoveryCaseId)."
+    $ledgerEntry = "$now - ASP.NET security patching: WUSA accepted KBs $($accepted -join ","); active compliance not verified ($RecoveryCaseId)."
     $ok = $true
     try {
         Ninja-Property-Set lastRemediationDate $now | Out-Null
@@ -185,7 +185,7 @@ try {
         Write-Log 'INFO' 'All missing target KBs are reported installed and reboot is pending; no reinstallation attempted.'
     } else {
         # .NET first to avoid an OS cumulative update blocking .NET servicing until reboot.
-        $attempted=@(); $accepted=@(); $failed=@(); $reboot=$false
+        $attempted=@(); $accepted=@(); $already=@(); $notApplicable=@(); $failed=@(); $reboot=$false
         $queue=@(@($state.NetKB,$state.OSKB) | Select-Object -Unique | Where-Object { $_ -in $state.Missing })
         # Server 2025 September 2024 checkpoint: later active builds already include it.
         if ($state.Build -eq 26100 -and $state.UBR -lt 1742) {
@@ -200,8 +200,17 @@ try {
                 $package=Get-StaticPackage $kb
                 $stage='PatchInstall'
                 $result=Install-StaticPackage $state $package
-                $accepted+=$result.KB
+                switch ($result.ExitCode) {
+                    2359302 { $already+=$result.KB }
+                    -2145124329 {
+                        $notApplicable+=$result.KB
+                        Write-Log 'INFO' "KB=$kb NotApplicable (may be superseded); compliance not established by installer."
+                        if ($kb -eq '5043080') { Write-Log 'WARN' 'Checkpoint not applicable; dependent MSUs not attempted.' }
+                    }
+                    default { $accepted+=$result.KB }
+                }
                 $reboot=($reboot -or $result.Reboot)
+                if ($kb -eq '5043080' -and $result.ExitCode -eq -2145124329) { break }
             } catch {
                 $failed+=$kb
                 Write-Log 'ERROR' "KB=$kb Stage=$stage Exception=$($_.Exception.Message)"
@@ -209,32 +218,14 @@ try {
             }
             # WUSA has exited before the next package is downloaded or installed.
         }
-        if ($reboot) {
-            # WUSA returned 3010: active DLLs may still be old or locked during servicing.
-            # Do not read them again in this run or claim active patch compliance.
-            $stage='PatchResult'
-            if ($failed.Count -eq 0) { $token='NO_ACTION'; $prefix='REBOOT_REQUIRED ' } else { $token='ERROR'; $prefix='' }
-            $summary="${prefix}PatchesVerified=False InstallerAcceptedKBs=$($accepted -join ',') FailedKBs=$($failed -join ',') RebootPending=True VerificationPending=True"
-            Write-Log 'INFO' 'Immediate DLL/GAC verification skipped after WUSA returned 3010; active compliance not yet established.'
-        } else {
-            $stage='PatchVerification'
-            try {
-                $state=Get-PatchStateWithRetry
-                if ($state.Missing.Count -eq 0) {
-                    $token='RESULT'; $summary="PatchesVerified=True RebootPending=$($state.Pending)"
-                    if ($failed.Count -gt 0) { $token='ERROR'; $summary+=" FailedKBs=$($failed -join ',')" }
-                    if (Update-RemediationLedger) { $summary+=' Ledger=Submitted' } else { $summary+=' Ledger=Warning' }
-                } elseif ($failed.Count -eq 0 -and $state.Pending -and (Test-TargetsReported $state)) {
-                    $token='NO_ACTION'
-                    $summary="REBOOT_REQUIRED PatchesVerified=False InstallerAcceptedKBs=$($accepted -join ',') MissingKBs=$($state.Missing -join ',') RebootPending=True VerificationPending=True"
-                } else {
-                    $token='ERROR'
-                    $summary="PatchesVerified=False InstallerAcceptedKBs=$($accepted -join ',') FailedKBs=$($failed -join ',') MissingKBs=$($state.Missing -join ',') RebootPending=$($state.Pending) VerificationPending=$($state.Pending)"
-                }
-            } catch {
-                $token='ERROR'
-                $summary="PatchesVerified=False InstallerAcceptedKBs=$($accepted -join ',') FailedKBs=$($failed -join ',') VerificationPending=True Stage=PatchVerification Type=$($_.Exception.GetType().Name) HResult=$($_.Exception.HResult)"
-            }
+        $stage='PatchResult'
+        if ($failed.Count -gt 0) { $token='ERROR' }
+        elseif ($accepted.Count -gt 0) { $token='RESULT' }
+        else { $token='NO_ACTION' }
+        $summary="InstallerAcceptedKBs=$($accepted -join ',') AlreadyInstalledKBs=$($already -join ',') NotApplicableKBs=$($notApplicable -join ',') FailedKBs=$($failed -join ',') RebootPending=$($state.Pending -or $reboot) PatchesVerified=False"
+        Write-Log 'INFO' 'Post-installation verification omitted; final token reflects installer outcomes only.'
+        if ($accepted.Count -gt 0) {
+            if (Update-RemediationLedger) { $summary+=' Ledger=Submitted' } else { $summary+=' Ledger=Warning' }
         }
     }
 } catch {
