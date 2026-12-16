@@ -1,5 +1,5 @@
 # ============================================================================
-# NAME: RDS Certificate Check - Pilot
+# NAME: RDS Certificate Check
 # AUTHORED BY: Cogan Goldwater
 # TYPE: EVALUATION
 # SCOPE: Windows Server | Windows PowerShell 5.1 (64-bit) | NinjaOne SYSTEM
@@ -32,9 +32,9 @@
 #   Unresolved in-scope dependencies block the gate; Windows/policy-managed
 #   listeners are preserved.
 #   HTTP.sys bindings, including port 3392, are informational only.
-#   Domain-joined Gateway/Web hosts without a local Broker and unrecognized
-#   MME thumbprints are held for review. Existing standalone production
-#   automation remains in place during the pilot.
+#   Gateway-only hosts (domain or workgroup) use local certificate checks;
+#   remote deployment membership is not established. Domain-joined Web hosts
+#   without a local Broker and unrecognized MME thumbprints remain held.
 #   Only writes are timestamped logs and creation of the log directory.
 #   No certificate imports/deletions, binding changes, service restarts,
 #   firewall changes, custom field writes or remediation actions.
@@ -425,7 +425,7 @@ function Invoke-DependencyChecks {
 
 function Invoke-Evaluation {
     New-Item -Path $LogRoot -ItemType Directory -Force -ErrorAction Stop | Out-Null
-    Write-Log "[START] Build=2026.12.16-pilot6 Computer=$env:COMPUTERNAME Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name) PS=$($PSVersionTable.PSVersion)"
+    Write-Log "[START] Build=2026.12.16-pilot7 Computer=$env:COMPUTERNAME Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name) PS=$($PSVersionTable.PSVersion)"
     if (-not [Environment]::Is64BitProcess) { throw 'Native 64-bit PowerShell required.' }
     Import-Module ServerManager -ErrorAction Stop
     $Features = @(Get-WindowsFeature -Name RDS-Gateway,RDS-Web-Access,RDS-Connection-Broker -ErrorAction Stop)
@@ -519,6 +519,13 @@ function Invoke-Evaluation {
             }
         }
         catch { Add-Issue "Broker discovery: $($_.Exception.Message)" }
+    }
+    elseif ($Gateway -and -not $Web) {
+        # Local Gateway renewal is valid without a local Broker or RD Web role.
+        # A domain join alone neither proves nor disproves remote deployment membership.
+        $script:Topology = 'LocalGatewayOnly'
+        $script:HA = 'NotApplicable'
+        Write-Log '[SCOPE] Gateway-only local checks; remote deployment membership not evaluated. No deployment certificate operations.'
     }
     elseif ($Computer.PartOfDomain) {
         $script:Topology = 'Undetermined'
