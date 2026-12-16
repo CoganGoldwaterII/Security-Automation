@@ -1,6 +1,6 @@
 # ============================================================================
-# NAME: RDS Certificate Renewal - Remediation
-# AUTHORED BY: Cogan Goldwater
+# NAME: RDS Certificate Renewal - Remediation Pilot
+# AUTHORED BY:
 # TYPE: REMEDIATION
 # SCOPE: Windows Server 2019+ | Windows PowerShell 5.1 (64-bit) | NinjaOne SYSTEM
 # VARIABLES:
@@ -15,12 +15,13 @@
 # CUSTOM FIELDS: None
 # LOGGING PATH: C:\MME\AutoLogs\RDGatewayCertRemediation.log
 # DESCRIPTION:
-#   First write pilot for consolidated Gateway/Web/Broker deployments with a
-#   single Broker (including configured HA), and local Session Host if present.
-#   Uses Pilot6 eligibility rules for live write preconditions and verification.
-#   Standalone, split Gateway/Web/Broker, multi-Broker and deployed HTML5 are
-#   held for review before writes in this first pilot. Remote Session Hosts
-#   are informational; native deployment operations may affect remote members.
+#   Consolidated Gateway/Web/Broker deployments with a single Broker (including
+#   configured HA), and Gateway-only hosts without a local Web or Broker role.
+#   Uses Pilot7 eligibility rules; includes eligible local Session Host listeners.
+#   Gateway-only uses the local RDS provider, not deployment certificate cmdlets;
+#   remote deployment membership is not evaluated. Split role deployments,
+#   multi-Broker and deployed HTML5 remain held. Remote Session Hosts are
+#   informational; native deployment operations may affect remote members.
 #   May interrupt users. Uses native RDS certificate assignments, local Gateway
 #   provider, existing IIS binding and custom local RDP listener where needed.
 #   May grant NETWORK SERVICE read access to the replacement private key only.
@@ -35,6 +36,10 @@
 #   A partial cleanup with no remaining PFX requires manual password-file review.
 #   Pilot3: resolve legacy CSP containers exposed through CNG for listener ACLs.
 #   Pilot4: use a fresh IIS ServerManager for each HTML5 inspection.
+#   Pilot5: restore Gateway-only local binding with transport and TLS verification.
+#   Pilot6: refresh the IISAdministration view before each HTML5 inspection.
+#   Pilot7: one state-gated retry for native RDS connection failures; failure-only
+#   diagnostics capture operation, deployment thumbprints, WinRM and RDS events.
 # ============================================================================
 
 $CertSourceFolder = 'C:\MME\CS'
@@ -252,8 +257,9 @@ $script:DependencyProbe = {
         try {
             # Do not import RDWebClientManagement: even its Get functions can initialize configuration.
             Import-Module IISAdministration -ErrorAction Stop
-            # Each pass owns its own ServerManager; do not dispose a module-cached instance.
-            $Manager = New-Object -TypeName 'Microsoft.Web.Administration.ServerManager' -ErrorAction Stop
+            # Refresh the module-owned view for every pass; do not dispose it directly.
+            Reset-IISServerManager -Confirm:$false -ErrorAction Stop | Out-Null
+            $Manager = Get-IISServerManager -ErrorAction Stop
             if (-not $Manager) { throw 'IIS ServerManager unavailable.' }
             try {
                 $FoundRDWeb = $false
@@ -296,7 +302,7 @@ $script:DependencyProbe = {
                 if (-not $FoundRDWeb) { throw 'RDWeb application not found.' }
                 if (-not $Published) { [pscustomobject]@{Kind='HTML5'; Status='Absent'; Reason='No production or test web client mapping or folder found'} }
             }
-            finally { $Manager.Dispose() }
+            finally { $Manager = $null }
         }
         catch {
             $BaseError = $_.Exception.GetBaseException()
@@ -514,6 +520,13 @@ function Read-LiveAssignments {
         }
         catch { Add-Issue "Broker discovery: $($_.FullyQualifiedErrorId)" }
     }
+    elseif ($Gateway -and -not $Web) {
+        # Local Gateway renewal is valid without a local Broker or RD Web role.
+        # A domain join alone neither proves nor disproves remote deployment membership.
+        $script:Topology = 'LocalGatewayOnly'
+        $script:HA = 'NotApplicable'
+        Write-Log '[SCOPE] Gateway-only local checks; remote deployment membership not evaluated. No deployment certificate operations.'
+    }
     elseif ($Computer.PartOfDomain) {
         $script:Topology = 'Undetermined'
         Add-Issue 'Domain-joined Gateway/Web host without local Broker; remote deployment membership not established by pilot.'
@@ -589,10 +602,15 @@ $script:OwnMutex = $false
 $script:Stage = 'Initialization'
 $script:CleanupOnly = $false
 $script:CleanupRemoved = @()
+$script:GatewayTransportBefore = @()
+$script:GatewayHttpEndpoints = @()
+$script:RdsWriteStarted = $null
 
 function Assert-HealthyDiscovery {
     if ($script:Issues.Count -or $script:LogFailed) { throw 'Required live-state discovery or logging failed.' }
-    if ($script:Topology -ne 'BrokerManaged' -or -not ($script:Gateway -and $script:Web -and $script:BrokerLocal)) { throw 'First write pilot requires consolidated Gateway/Web/Broker.' }
+    if ($script:Topology -eq 'LocalGatewayOnly') {
+        if (-not $script:Gateway -or $script:Web -or $script:BrokerLocal -or @($script:Findings | Where-Object Source -eq 'RDSProvider').Count -ne 1 -or @($script:Findings | Where-Object Source -eq 'Get-RDCertificate').Count) { throw 'Gateway-only scope is ambiguous.' }
+    } elseif ($script:Topology -ne 'BrokerManaged' -or -not ($script:Gateway -and $script:Web -and $script:BrokerLocal)) { throw 'Unsupported topology; requires Gateway-only or consolidated Gateway/Web/Broker.' }
     if ($script:Html5Present) { throw 'Published HTML5 detected; hold before writes for dedicated validation of certificate publishing.' }
 }
 function Assert-Log { if ($script:LogFailed) { throw 'Logging unavailable; stop further writes.' } }
@@ -828,6 +846,7 @@ function Get-HttpBindingKeys {
 }
 function Test-OwnedHttpBinding {
     param($Block)
+    if ($script:OriginalTopology -eq 'LocalGatewayOnly' -and $Block.Kind -eq 'IP:port' -and $script:GatewayHttpEndpoints -contains $Block.Endpoint) { return $true }
     foreach ($B in $script:BindingTargets.Values) {
         if ($B.Binding -notmatch '^(.*):(\d+):([^:]*)$') { throw 'Unable to parse owned HTTPS binding.' }
         $IP=$Matches[1]; $Port=$Matches[2]; $HostName=$Matches[3]
@@ -857,10 +876,15 @@ function Assert-HttpBindingKeys {
     Write-Log '[HTTP.SYS VERIFIED] Non-3392 endpoints and binding properties preserved; only approved certificate changes allowed.'
 }
 function Get-IisSnapshot {
+    if ($script:OriginalTopology -eq 'LocalGatewayOnly') {
+        $IisFeature = Get-WindowsFeature -Name Web-Server -ErrorAction Stop
+        if (-not $IisFeature) { throw 'IIS feature state could not be established.' }
+        if (-not $IisFeature.Installed) { return }
+    }
     Import-Module WebAdministration -ErrorAction Stop
     foreach ($Site in Get-Website -ErrorAction Stop) {
         foreach ($Binding in Get-WebBinding -Name $Site.Name -ErrorAction Stop) {
-            [pscustomobject]@{Key=('{0}|{1}|{2}' -f $Site.Name,$Binding.protocol,$Binding.bindingInformation); Thumb=(Normalize-Thumbprint $Binding.certificateHash); Store=[string]$Binding.certificateStoreName; Flags=[int]$Binding.sslFlags}
+            [pscustomobject]@{Key=('{0}|{1}|{2}' -f $Site.Name,$Binding.protocol,$Binding.bindingInformation); Thumb=(Normalize-Thumbprint $Binding.certificateHash); Store=[string]$Binding.certificateStoreName; Flags=[int]$Binding.sslFlags; Site=[string]$Site.Name; Protocol=[string]$Binding.protocol; Binding=[string]$Binding.bindingInformation}
         }
     }
 }
@@ -875,6 +899,73 @@ function Assert-IisIntegrity {
         }
     }
 }
+function Get-LocalGatewayTransports {
+    $Settings=@(Get-CimInstance -Namespace 'root/cimv2/TerminalServices' -ClassName Win32_TSGatewayServerSettings -ErrorAction Stop)
+    if ($Settings.Count -ne 1) { throw 'Gateway transport settings missing or ambiguous.' }
+    # Microsoft WMI: transport 0 is RPC over HTTP, 1 is HTTP; UDP is not changed.
+    foreach ($Transport in @(0,1)) {
+        $Enabled=Invoke-CimMethod -InputObject $Settings[0] -MethodName IsTransportEnabled -Arguments @{TransportType=[uint16]$Transport} -ErrorAction Stop
+        if ($null -eq $Enabled.ReturnValue -or $Enabled.ReturnValue -ne 0 -or $null -eq $Enabled.Enabled) { throw 'Unable to establish Gateway transport state.' }
+        if (-not $Enabled.Enabled) { continue }
+        $Data=Invoke-CimMethod -InputObject $Settings[0] -MethodName GetIPAndPort -Arguments @{TransportType=[uint16]$Transport} -ErrorAction Stop
+        if ($null -eq $Data.ReturnValue -or $Data.ReturnValue -ne 0 -or [int]$Data.Port -lt 1 -or [int]$Data.Port -gt 65535 -or [int]$Data.Port -eq 3392) { throw 'Unable to establish Gateway HTTPS transport endpoint.' }
+        $IP=$null
+        if (-not [Net.IPAddress]::TryParse(([string]$Data.IPAddress).Trim('[',']'),[ref]$IP)) { throw 'Gateway transport IP address unavailable or ambiguous.' }
+        $Address=$IP.ToString(); $Port=[int]$Data.Port
+        $Endpoint=if ($IP.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { "[${Address}]:$Port" } else { "${Address}:$Port" }
+        [pscustomobject]@{Transport=$Transport; Address=$Address; Port=$Port; Endpoint=$Endpoint}
+    }
+}
+function Initialize-LocalGatewayBindings {
+    $Gateway=@($script:Before | Where-Object Source -eq 'RDSProvider')
+    if ($Gateway.Count -ne 1 -or $Gateway[0].State -notin @('Current','NeedsRenewal')) { throw 'Gateway binding is not a confirmed MME assignment.' }
+    $Thumb=$Gateway[0].Thumbprint
+    $script:GatewayTransportBefore=@(Get-LocalGatewayTransports)
+    if (-not $script:GatewayTransportBefore.Count) { throw 'No enabled Gateway TCP transport identified.' }
+    foreach ($T in $script:GatewayTransportBefore) {
+        $Rows=@($script:HttpKeys | Where-Object { $_.Kind -eq 'IP:port' -and $_.Endpoint -eq $T.Endpoint })
+        if ($Rows.Count -ne 1 -or $Rows[0].Thumb -ne $Thumb -or -not @($Rows[0].Properties | Where-Object { $_ -match '^Certificate Store Name\s*:\s*My$' }).Count) { throw "Gateway transport binding does not match provider certificate or store: $($T.Endpoint)" }
+        $script:GatewayHttpEndpoints += $T.Endpoint
+        Write-Log "[GATEWAY TRANSPORT] Type=$($T.Transport) Endpoint=$($T.Endpoint) Thumb=$Thumb"
+    }
+    $script:GatewayHttpEndpoints=@($script:GatewayHttpEndpoints | Sort-Object -Unique)
+    # The native Gateway provider may affect its IIS HTTPS binding. Authorize
+    # only an exact, confirmed Gateway RPC site; hold overlapping shared sites.
+    foreach ($B in @($script:IisBefore | Where-Object Protocol -eq 'https')) {
+        if ($B.Binding -notmatch '^(.*):(\d+):([^:]*)$') { throw 'Unable to parse IIS HTTPS binding.' }
+        $Address=$Matches[1].Trim('[',']'); $Port=[int]$Matches[2]; $Name=$Matches[3]
+        $Overlapping=@($script:GatewayTransportBefore | Where-Object { $_.Port -eq $Port -and ($Address -in @('*','','0.0.0.0','::') -or $_.Address -in @('0.0.0.0','::') -or $_.Address -eq $Address) })
+        if (-not $Overlapping.Count) { continue }
+        $Exact=@($Overlapping | Where-Object { $_.Address -eq $Address -or ($Address -in @('*','') -and $_.Address -in @('0.0.0.0','::')) })
+        if (-not $Exact.Count -or $Name -or $B.Flags -ne 0 -or $B.Thumb -ne $Thumb -or $B.Store -ne 'My') { throw "Gateway HTTPS endpoint overlaps an ambiguous IIS binding: $($B.Key)" }
+        $Apps=@(Get-WebApplication -Site $B.Site -ErrorAction Stop)
+        if (-not @($Apps | Where-Object Path -match '^/(Rpc|RpcWithCert)(/|$)').Count -or @($Apps | Where-Object Path -notmatch '^/(Rpc|RpcWithCert)(/|$)').Count) { throw "Gateway HTTPS endpoint overlaps an unrelated or unconfirmed IIS site: $($B.Site)" }
+        $script:AllowedIisKeys += $B.Key
+        Write-Log "[GATEWAY IIS] Confirmed RPC binding=$($B.Key)"
+    }
+}
+function Verify-LocalGatewayPresentation {
+    param([switch]$Baseline)
+    $After=@(Get-LocalGatewayTransports)
+    if ($After.Count -ne $script:GatewayTransportBefore.Count -or @(Compare-Object -ReferenceObject $script:GatewayTransportBefore -DifferenceObject $After -Property Transport,Endpoint).Count) { throw 'Gateway transport address, port or enabled state changed.' }
+    $Finding=@($script:Findings | Where-Object Source -eq 'RDSProvider')
+    if ($Finding.Count -ne 1) { throw 'Gateway assignment missing from verification.' }
+    $Expected=$Finding[0].Thumbprint
+    if (-not $Baseline -and $Expected -ne $script:TargetThumb) { throw 'Gateway assignment is not current.' }
+    $Http=@(Get-HttpBindingKeys)
+    foreach ($T in $After) {
+        $Rows=@($Http | Where-Object { $_.Kind -eq 'IP:port' -and $_.Endpoint -eq $T.Endpoint })
+        if ($Rows.Count -ne 1 -or $Rows[0].Thumb -ne $Expected) { throw "Gateway HTTP.sys certificate differs from provider: $($T.Endpoint)" }
+        $ConnectAddress=if ($T.Address -eq '0.0.0.0') { '127.0.0.1' } elseif ($T.Address -eq '::') { '::1' } else { $T.Address }
+        Test-LiveTls $ConnectAddress $T.Port $env:COMPUTERNAME $Expected
+    }
+    $CurrentIis=@(Get-IisSnapshot)
+    foreach ($Key in $script:AllowedIisKeys) {
+        $Rows=@($CurrentIis | Where-Object Key -eq $Key)
+        if ($Rows.Count -ne 1 -or $Rows[0].Thumb -ne $Expected) { throw "Gateway IIS certificate differs from provider: $Key" }
+    }
+    Write-Log '[GATEWAY VERIFIED] HTTPS transport configuration and TLS presentation match Gateway certificate.'
+}
 function Read-GatewayThumb {
     $Item = Get-Item 'RDS:\GatewayServer\SSLCertificate\Thumbprint' -ErrorAction Stop
     $Thumb = Normalize-Thumbprint $Item.CurrentValue
@@ -882,11 +973,99 @@ function Read-GatewayThumb {
     if (-not $Thumb) { throw 'Gateway thumbprint unavailable.' }
     return $Thumb
 }
+# Native thumbprint operations never receive the staged password. Still omit
+# potentially sensitive exception/event payloads; never dump invocation objects.
+function Format-RdsDiagnosticText {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '(none)' }
+    if ($Value -match '(?i)password|passwd|\bpwd\b|secret|private\s*key|credential|access\s*token|bearer|authorization|connection\s*string|connectionstring|data\s*source\s*=|user\s*id\s*=|encodedcommand|BEGIN [A-Z ]*KEY|[A-Za-z0-9+/]{80,}={0,2}') { return '[omitted: potentially sensitive text]' }
+    $Value = $Value -replace '[\x00-\x1f\x7f]+',' '
+    if ($Value.Length -gt 1000) { $Value=$Value.Substring(0,1000)+' [truncated]' }
+    return $Value
+}
+function Write-RdsNativeError {
+    param([string]$Operation,[System.Management.Automation.ErrorRecord]$Record)
+    $Ex=$Record.Exception
+    $Base=$Ex.GetBaseException()
+    Write-Log "[RDS NATIVE ERROR] Operation=$Operation Category=$($Record.CategoryInfo.Category) ErrorId=$(Format-RdsDiagnosticText $Record.FullyQualifiedErrorId) Exception=$($Ex.GetType().FullName) HResult=$($Ex.HResult) BaseException=$($Base.GetType().FullName) BaseHResult=$($Base.HResult)"
+    Write-Log "[RDS NATIVE MESSAGE] Operation=$Operation Message=$(Format-RdsDiagnosticText $Ex.Message) BaseMessage=$(Format-RdsDiagnosticText $Base.Message)"
+    if ($Record.ErrorDetails -and $Record.ErrorDetails.Message) { Write-Log "[RDS NATIVE DETAIL] Operation=$Operation Message=$(Format-RdsDiagnosticText $Record.ErrorDetails.Message)" }
+}
+function Test-RdsConnectionError {
+    param([System.Management.Automation.ErrorRecord]$Record)
+    return ([string]$Record.FullyQualifiedErrorId -match '^ConnectionAttemptFailed(?:,|$)')
+}
 function Read-RoleThumb {
     param([string]$Role)
-    $Rows = @(Get-RDCertificate -Role $Role -ConnectionBroker $script:Broker -ErrorAction Stop)
-    if ($Rows.Count -ne 1) { throw "Role certificate verification ambiguous: $Role" }
-    return (Normalize-Thumbprint $Rows[0].Thumbprint)
+    for ($Attempt=1; $Attempt -le 2; $Attempt++) {
+        try {
+            $Rows = @(Get-RDCertificate -Role $Role -ConnectionBroker $script:Broker -ErrorAction Stop)
+            if ($Rows.Count -ne 1) { throw "Role certificate verification ambiguous: $Role" }
+            return (Normalize-Thumbprint $Rows[0].Thumbprint)
+        } catch {
+            Write-RdsNativeError "Get-RDCertificate/$Role/Attempt$Attempt" $_
+            if ($Attempt -ge 2 -or -not (Test-RdsConnectionError $_)) { throw }
+            Write-Log "[RDS RETRY] Read-only role query $Role after connection failure."
+            Start-Sleep -Seconds 5
+        }
+    }
+}
+function Assert-RdsRetryState {
+    # A failed native write can be partially applied. Retry only if every role
+    # is still in its previously known state, and topology and protections agree.
+    Assert-Log
+    Assert-StagedInputs
+    Assert-ServiceHealth
+    Assert-IisIntegrity
+    Assert-HttpBindingKeys
+    $MembersNow=@(Get-RDServer -ConnectionBroker $script:Broker -ErrorAction Stop | ForEach-Object { "$($_.Server)|$(@($_.Roles | Sort-Object) -join ',')" } | Sort-Object)
+    if ($MembersNow.Count -ne $script:MemberBefore.Count -or @(Compare-Object -ReferenceObject $script:MemberBefore -DifferenceObject $MembersNow).Count) { throw 'Deployment membership changed; no retry.' }
+    $Rows=@(Get-RDCertificate -ConnectionBroker $script:Broker -ErrorAction Stop)
+    $ExpectedRoles=@($script:Before | Where-Object Source -eq 'Get-RDCertificate')
+    if ($Rows.Count -ne $ExpectedRoles.Count) { throw 'Deployment assignment count changed; no retry.' }
+    foreach ($Finding in $ExpectedRoles) {
+        $Name=$Finding.Name.Substring('Deployment.'.Length)
+        $Match=@($Rows | Where-Object { [string]$_.Role -eq $Name })
+        $Expected=if ($script:Verified.ContainsKey($Finding.Name)) { $script:TargetThumb } else { $Finding.Thumbprint }
+        if ($Match.Count -ne 1 -or (Normalize-Thumbprint $Match[0].Thumbprint) -ne $Expected) { throw "Deployment assignment changed after failed operation: $Name; no retry." }
+    }
+    Assert-Log
+}
+function Write-RdsFailureDiagnostics {
+    # Best effort, read-only, only after a failed Broker-managed deployment stage.
+    # All findings go to this run's log; no remote session or config changes.
+    Write-Log "[RDS DIAGNOSTICS] Broker=$script:Broker Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+    try {
+        $Cmd=Get-Command Set-RDCertificate -ErrorAction Stop
+        Write-Log "[RDS MODULE] Source=$($Cmd.Source) Version=$($Cmd.Version)"
+    } catch { Write-RdsNativeError 'Command metadata' $_ }
+    try {
+        foreach ($Row in @(Get-RDCertificate -ConnectionBroker $script:Broker -ErrorAction Stop)) {
+            $Thumb=Normalize-Thumbprint $Row.Thumbprint
+            Write-Log "[RDS AFTER FAILURE] Role=$($Row.Role) Thumbprint=$Thumb Target=$($Thumb -eq $script:TargetThumb)"
+        }
+    } catch { Write-RdsNativeError 'Get-RDCertificate/Failure snapshot' $_ }
+    try { Write-Log "[RDS AFTER FAILURE] LocalGatewayThumb=$(Read-GatewayThumb)" } catch { Write-RdsNativeError 'Local Gateway/Failure snapshot' $_ }
+    try {
+        foreach ($B in @(Get-IisSnapshot | Where-Object Protocol -eq 'https')) { Write-Log "[RDS AFTER FAILURE] IIS=$($B.Key) Thumbprint=$($B.Thumb) Store=$($B.Store) Flags=$($B.Flags)" }
+    } catch { Write-RdsNativeError 'IIS/Failure snapshot' $_ }
+    foreach ($HostName in @(@($script:Broker)+@($script:Members | ForEach-Object { [string]$_.Server }) | Where-Object { $_ } | Sort-Object -Unique)) {
+        try {
+            Test-WSMan -ComputerName $HostName -Authentication Kerberos -ErrorAction Stop | Out-Null
+            Write-Log "[RDS WINRM] Server=$HostName Kerberos=OK"
+        } catch { Write-RdsNativeError "Test-WSMan/$HostName" $_ }
+    }
+    if ($script:RdsWriteStarted) {
+        $Logs=@('Microsoft-Windows-WinRM/Operational','Microsoft-Windows-TerminalServices-SessionBroker/Operational','Microsoft-Windows-TerminalServices-SessionBroker/Admin','Microsoft-Windows-TerminalServices-Gateway/Operational','Microsoft-Windows-RemoteDesktopServices-RDManagement/Operational')
+        foreach ($Channel in $Logs) {
+            try {
+                $Events=@(Get-WinEvent -FilterHashtable @{LogName=$Channel; StartTime=$script:RdsWriteStarted.AddSeconds(-5); Level=@(1,2,3)} -MaxEvents 8 -ErrorAction Stop)
+                foreach ($Event in $Events) {
+                    Write-Log "[RDS EVENT] Log=$Channel Time=$($Event.TimeCreated) Id=$($Event.Id) Provider=$($Event.ProviderName) Message=$(Format-RdsDiagnosticText $Event.Message)"
+                }
+            } catch { Write-Log "[RDS EVENT] Log=$Channel Query=$($_.FullyQualifiedErrorId)" }
+        }
+    }
 }
 function Read-Listener {
     $Rows = @(Get-CimInstance -Namespace 'root/cimv2/TerminalServices' -ClassName Win32_TSGeneralSetting -Filter "TerminalName='RDP-Tcp'" -ErrorAction Stop)
@@ -929,6 +1108,7 @@ function Test-LiveTls {
 }
 function Verify-LocalPresentation {
     param([switch]$Baseline)
+    if ($script:OriginalTopology -eq 'LocalGatewayOnly') { Verify-LocalGatewayPresentation -Baseline:$Baseline }
     $States=if ($Baseline) { @('Current','NeedsRenewal') } else { @('Current') }
     foreach ($Finding in @($script:Findings | Where-Object { $_.Source -eq 'IIS' -and $_.State -in $States })) {
         $B=$script:BindingTargets[$Finding.Name]
@@ -942,13 +1122,14 @@ function Verify-LocalPresentation {
     if ($Listeners.Count) {
         if ($Listeners.Count -ne 1) { throw 'Ambiguous local listener presentation.' }
         $RdpPort=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name PortNumber -ErrorAction Stop).PortNumber
-        Test-LiveTls '127.0.0.1' ([int]$RdpPort) $script:Broker $Listeners[0].Thumbprint -Rdp
+        $TlsName=if ($script:OriginalTopology -eq 'LocalGatewayOnly') { $env:COMPUTERNAME } else { $script:Broker }
+        Test-LiveTls '127.0.0.1' ([int]$RdpPort) $TlsName $Listeners[0].Thumbprint -Rdp
     }
 }
 function Invoke-Remediation {
     $script:Stage='Preflight'
     New-Item -Path $LogRoot -ItemType Directory -Force -ErrorAction Stop | Out-Null
-    Write-Log "[START] Build=2026.12.16-rem-pilot4 Computer=$env:COMPUTERNAME Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name) PS=$($PSVersionTable.PSVersion)"
+    Write-Log "[START] Build=2026.12.16-rem-pilot7 Computer=$env:COMPUTERNAME Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name) PS=$($PSVersionTable.PSVersion)"
     Assert-Log
     if (-not [Environment]::Is64BitProcess -or [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne 'S-1-5-18') { throw 'Native 64-bit SYSTEM execution required.' }
     $script:Mutex = [Threading.Mutex]::new($false,'Global\MME-RDS-Certificate-Renewal')
@@ -969,8 +1150,9 @@ function Invoke-Remediation {
         $script:CleanupOnly=$true
         Write-Log '[CLEANUP ONLY] No renewals pending; verify live state before staged cleanup.'
     }
-    if (-not $script:CleanupOnly -and -not (Get-Command Set-RDCertificate -ErrorAction Stop).Parameters.ContainsKey('Thumbprint')) { throw 'Installed RDS module lacks supported thumbprint parameter.' }
+    if (-not $script:CleanupOnly -and $script:Topology -eq 'BrokerManaged' -and -not (Get-Command Set-RDCertificate -ErrorAction Stop).Parameters.ContainsKey('Thumbprint')) { throw 'Installed RDS module lacks supported thumbprint parameter.' }
     if (@($script:Before | Where-Object { $_.Source -in @('Get-RDCertificate','RDSProvider','IIS') -and $_.State -eq 'Unrelated' }).Count) { throw 'Unrelated certificate on deployment/Gateway/RDWeb; native write side effects require review.' }
+    $script:OriginalTopology=$script:Topology
     $script:OriginalBroker=$script:Broker
     $script:OriginalHA=$script:HA
     $script:MemberBefore=@($script:Members | ForEach-Object { "$($_.Server)|$(@($_.Roles | Sort-Object) -join ',')" } | Sort-Object)
@@ -984,8 +1166,19 @@ function Invoke-Remediation {
         if ($B.Store -ne 'My') { throw 'Non-My RDWeb certificate store requires review.' }
         $script:AllowedIisKeys += "$($B.Site)|https|$($B.Binding)"
     }
+    if ($script:OriginalTopology -eq 'LocalGatewayOnly') { Initialize-LocalGatewayBindings }
     foreach ($B in $script:IisBefore) { Write-Log "[IIS BEFORE] $($B.Key) Thumb=$($B.Thumb) Store=$($B.Store) Flags=$($B.Flags)" }
-    foreach ($Name in @('TSGateway','Tssdis','RDMS','W3SVC','WAS','TermService')) { Save-ServiceTree $Name; if ($script:ServiceBefore[$Name] -ne 'Running') { throw "Required service not running: $Name" } }
+    if ($script:OriginalTopology -eq 'LocalGatewayOnly') {
+        $Required=@('TSGateway')
+        if (@($script:Before | Where-Object Source -in @('RDPListener','ListenerManaged')).Count) { $Required += 'TermService' }
+        foreach ($Name in $Required) { Save-ServiceTree $Name; if ($script:ServiceBefore[$Name] -ne 'Running') { throw "Required service not running: $Name" } }
+        # Preserve any installed IIS/RDP services without requiring absent roles to exist.
+        foreach ($Name in @('W3SVC','WAS','TermService')) {
+            if (Get-Service -Name $Name -ErrorAction SilentlyContinue) { Save-ServiceTree $Name }
+        }
+    } else {
+        foreach ($Name in @('TSGateway','Tssdis','RDMS','W3SVC','WAS','TermService')) { Save-ServiceTree $Name; if ($script:ServiceBefore[$Name] -ne 'Running') { throw "Required service not running: $Name" } }
+    }
     try { $Connections=@(Get-CimInstance -Namespace 'root/cimv2/TerminalServices' -ClassName Win32_TSGatewayConnection -ErrorAction Stop); Write-Log "[CONNECTIONS] Gateway=$($Connections.Count)" } catch { Write-Log '[INFO] Gateway connection count unavailable; maintenance proceeds.' }
     try { $Sessions=@(& quser.exe 2>$null); if ($LASTEXITCODE -eq 0) { Write-Log "[CONNECTIONS] LocalSessions=$([Math]::Max(0,$Sessions.Count-1))" } else { Write-Log '[INFO] Local session count unavailable or no sessions.' } } catch { Write-Log '[INFO] Local session count unavailable.' }
     Write-Log "[PLAN] Count=$($script:Planned.Count) Names=$($script:Planned.Name -join ',')"
@@ -1024,13 +1217,30 @@ function Invoke-Remediation {
     foreach ($F in @($script:Planned | Where-Object Source -eq 'Get-RDCertificate')) {
         Assert-Log
         $Role=$F.Name.Substring('Deployment.'.Length)
+        Write-Log "[RDS READ BEFORE] Role=$Role"
         $Actual=Read-RoleThumb $Role; Assert-EligibleThumb $Actual $F
         if ($Actual -ne $script:TargetThumb) {
-            Write-Log "[WRITE] Deployment.$Role"
             if ($Role -eq 'RDGateway') { $GatewayChanged=$true }
-            Set-RDCertificate -Role $Role -Thumbprint $script:TargetThumb -ConnectionBroker $script:Broker -Force -ErrorAction Stop | Out-Null
+            if (-not $script:RdsWriteStarted) { $script:RdsWriteStarted=Get-Date }
+            for ($Attempt=1; $Attempt -le 2; $Attempt++) {
+                Assert-Log
+                Write-Log "[WRITE] Deployment.$Role Attempt=$Attempt"
+                try {
+                    Set-RDCertificate -Role $Role -Thumbprint $script:TargetThumb -ConnectionBroker $script:Broker -Force -ErrorAction Stop | Out-Null
+                    Write-Log "[RDS WRITE RETURNED] Role=$Role Attempt=$Attempt"
+                    break
+                } catch {
+                    Write-RdsNativeError "Set-RDCertificate/$Role/Attempt$Attempt" $_
+                    if ($Attempt -ge 2 -or -not (Test-RdsConnectionError $_)) { throw }
+                    Start-Sleep -Seconds 5
+                    try { Assert-RdsRetryState } catch { Write-RdsNativeError "Retry safety check/$Role" $_; throw }
+                    Write-Log "[RDS RETRY] Role=$Role same planned thumbprint; verified pre-write assignment state, membership, services and binding protections."
+                }
+            }
         }
+        Write-Log "[RDS READ AFTER] Role=$Role"
         if ((Read-RoleThumb $Role) -ne $script:TargetThumb) { throw "Role verification failed: $Role" }
+        Write-Log "[RDS VERIFIED] Role=$Role Thumbprint=$script:TargetThumb"
         $script:Verified[$F.Name]=$true
         Assert-IisIntegrity
         Assert-HttpBindingKeys
@@ -1079,9 +1289,9 @@ function Invoke-Remediation {
     Assert-IisIntegrity
     Read-LiveAssignments
     Assert-HealthyDiscovery
-    if ($script:Broker -ne $script:OriginalBroker -or $script:HA -ne $script:OriginalHA) { throw 'Broker or HA topology changed.' }
+    if ($script:Topology -ne $script:OriginalTopology -or $script:Broker -ne $script:OriginalBroker -or $script:HA -ne $script:OriginalHA) { throw 'Broker or HA topology changed.' }
     $MemberAfter=@($script:Members | ForEach-Object { "$($_.Server)|$(@($_.Roles | Sort-Object) -join ',')" } | Sort-Object)
-    if (@(Compare-Object -ReferenceObject $script:MemberBefore -DifferenceObject $MemberAfter).Count) { throw 'Deployment membership changed.' }
+    if ($script:MemberBefore.Count -ne $MemberAfter.Count -or ($script:MemberBefore.Count -gt 0 -and @(Compare-Object -ReferenceObject $script:MemberBefore -DifferenceObject $MemberAfter).Count)) { throw 'Deployment membership changed.' }
     if ($script:ListenerBefore -and -not @($script:Planned | Where-Object Source -eq 'RDPListener').Count) {
         if (-not $script:ListenerSnapshot -or $script:ListenerSnapshot.Type -ne $script:ListenerBefore.Type -or $script:ListenerSnapshot.Thumb -ne $script:ListenerBefore.Thumb) { throw 'Unplanned local listener change.' }
     }
@@ -1111,6 +1321,9 @@ catch {
     if ($script:MutationStarted) {
         try { Start-PreviouslyRunning 3>$null 4>$null 5>$null 6>$null | Out-Null } catch { Write-Log '[ERROR] Service recovery incomplete; inspect service verification entries.' }
         try { Assert-ServiceHealth } catch { Write-Log '[ERROR] Final service state differs from baseline.' }
+    }
+    if ($script:Stage -eq 'Deployment assignments' -and $script:Topology -eq 'BrokerManaged') {
+        try { Write-RdsFailureDiagnostics 3>$null 4>$null 5>$null 6>$null | Out-Null } catch { Write-Log '[RDS DIAGNOSTICS] Collection incomplete.' }
     }
     $script:Failed=$true
 }
