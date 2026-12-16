@@ -1,5 +1,5 @@
 # ============================================================================
-# NAME: RDS Certificate Check
+# NAME: RDS Certificate Check - Pilot
 # AUTHORED BY: Cogan Goldwater
 # TYPE: EVALUATION
 # SCOPE: Windows Server | Windows PowerShell 5.1 (64-bit) | NinjaOne SYSTEM
@@ -13,6 +13,9 @@
 #               assignments are current or unrelated.
 #   ERROR     - Required discovery, identity, eligibility or logging failed.
 #               Takes precedence over actionable findings.
+#   Summary: renewals needed / confirmed MME assignments (current + renewal).
+#   RemoteMembers, if present, lists deployment members only; their local
+#   certificate assignments are not evaluated or included in the count.
 # CUSTOM FIELDS:
 #   Reads: None
 #   Writes: None
@@ -23,6 +26,11 @@
 #   RD Web Access, Connection Broker (RDRedirector), Publishing (RDPublishing),
 #   local Gateway provider and RD Web IIS HTTPS certificate assignments.
 #   Supports HA and non-HA Broker deployments and custom HTTPS ports.
+#   Also checks published HTML5 Broker certificates and Session Host RDP
+#   listeners on the local machine only. Remote deployment members are noted
+#   without querying their local certificates or making remote changes.
+#   Unresolved in-scope dependencies block the gate; Windows/policy-managed
+#   listeners are preserved.
 #   HTTP.sys bindings, including port 3392, are informational only.
 #   Domain-joined Gateway/Web hosts without a local Broker and unrecognized
 #   MME thumbprints are held for review. Existing standalone production
@@ -60,6 +68,7 @@ $script:TargetThumb = 'Unknown'
 $script:TargetCert = $null
 $script:LocalCerts = @()
 $script:LogFailed = $false
+$script:RemoteMembers = @()
 
 function Write-Log {
     param([string]$Message)
@@ -227,15 +236,196 @@ function Complete-Evaluation {
     # Ninja uses a substring gate; dynamic values must never supply its token.
     $Summary = $Summary -replace '[\r\n|\x00-\x1F]+',' '
     $Summary = $Summary -replace '(?i)TRIGGER','TRIG_GER'
-    $Message = "$Token | $Summary"
-    Write-Log $Message
-    if ($script:LogFailed) { $Message = "ERROR | Unable to write evaluation log RunID=$RunID" }
+    # Keep the complete diagnostic summary in the log, not Ninja stdout.
+    Write-Log "$Token | $Summary"
+    $Count = "$($Needed.Count)/$($Needed.Count + $Current.Count)"
+    $Message = "$Token | $Count"
+    if ($script:RemoteMembers.Count) {
+        $Remote = (@($script:RemoteMembers | Sort-Object -Unique) -join ',')
+        $Remote = $Remote -replace '[\r\n|\x00-\x1F]+',' '
+        $Remote = $Remote -replace '(?i)TRIGGER','TRIG_GER'
+        $Message += " | RemoteMembers=$Remote"
+    }
+    if ($script:LogFailed) { $Message = "ERROR | $Count" }
     return $Message
+}
+
+# Dependency checks are isolated from the validated Pilot4 discovery path.
+# This script block runs locally only.
+$script:DependencyProbe = {
+    param([bool]$CheckWeb, [bool]$CheckListener)
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    function Convert-ProbeCert {
+        param($Cert)
+        if (-not $Cert) { return $null }
+        [pscustomobject]@{
+            Subject = [string]$Cert.Subject
+            NotAfter = $Cert.NotAfter
+            DnsNameList = @($Cert.DnsNameList | ForEach-Object { if ($_.Unicode) { [string]$_.Unicode } else { [string]$_ } }) + @($Cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::DnsName,$false))
+            HasPrivateKey = [bool]$Cert.HasPrivateKey
+        }
+    }
+    function Resolve-WebPath {
+        param($Mappings, [string]$VirtualPath)
+        $Match = $Mappings.Keys | Where-Object { $VirtualPath -eq $_ -or $VirtualPath.StartsWith("$_/",[StringComparison]::OrdinalIgnoreCase) } | Sort-Object Length -Descending | Select-Object -First 1
+        if (-not $Match) { throw 'No physical mapping for published web client path.' }
+        $Root = [Environment]::ExpandEnvironmentVariables([string]$Mappings[$Match])
+        if ([string]::IsNullOrWhiteSpace($Root)) { throw 'Published web client physical mapping is empty.' }
+        $Tail = $VirtualPath.Substring($Match.Length).TrimStart('/').Replace('/','\')
+        if ($Tail) { return (Join-Path $Root $Tail) }
+        return $Root
+    }
+    if ($CheckWeb) {
+        try {
+            # Do not import RDWebClientManagement: even its Get functions can initialize configuration.
+            Import-Module IISAdministration -ErrorAction Stop
+            $Manager = Get-IISServerManager -ErrorAction Stop
+            if (-not $Manager) { throw 'IIS ServerManager unavailable.' }
+            try {
+                $FoundRDWeb = $false
+                $Published = 0
+                foreach ($Site in $Manager.Sites) {
+                    $Apps = @($Site.Applications | Where-Object { $_.Path -eq '/RDWeb' -or $_.Path -like '/RDWeb/*' })
+                    if (-not @($Apps | Where-Object Path -eq '/RDWeb').Count) { continue }
+                    $FoundRDWeb = $true
+                    $Mappings = @{}
+                    foreach ($App in $Apps) {
+                        foreach ($Dir in $App.VirtualDirectories) {
+                            $Virtual = ([string]$App.Path).TrimEnd('/') + ([string]$Dir.Path).TrimEnd('/')
+                            if ($Mappings.ContainsKey($Virtual)) { throw 'Duplicate RDWeb virtual mapping.' }
+                            $Mappings[$Virtual] = [string]$Dir.PhysicalPath
+                        }
+                    }
+                    foreach ($Client in @('webclient','webclient-test')) {
+                        $Root = "/RDWeb/$Client"
+                        $Mapped = @($Mappings.Keys | Where-Object { $_ -eq $Root -or $_ -like "$Root/*" }).Count -gt 0
+                        $Physical = Resolve-WebPath $Mappings $Root
+                        if (-not $Mapped -and -not (Test-Path -LiteralPath $Physical -PathType Container -ErrorAction Stop)) { continue }
+                        $Published++
+                        $Label = "$($Site.Name)/$Client"
+                        # Read the actual published config mapping, not a guessed certificate store.
+                        $Config = Resolve-WebPath $Mappings "$Root/config"
+                        $CertPath = Join-Path $Config 'brokercert.cer'
+                        if (-not (Test-Path -LiteralPath $CertPath -PathType Leaf -ErrorAction Stop)) {
+                            [pscustomobject]@{Kind='HTML5'; Label=$Label; Status='Error'; Reason='Published web client broker certificate file missing'; Path=$CertPath}
+                            continue
+                        }
+                        # Reject PFX or other containers even if mislabeled .cer.
+                        if ([System.Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($CertPath) -ne [System.Security.Cryptography.X509Certificates.X509ContentType]::Cert) { throw 'Published Broker file is not a single public certificate.' }
+                        $Cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $CertPath
+                        try {
+                            [pscustomobject]@{Kind='HTML5'; Label=$Label; Status='Found'; Thumbprint=$Cert.Thumbprint; Certificate=(Convert-ProbeCert $Cert); Path=$CertPath}
+                        }
+                        finally { $Cert.Dispose() }
+                    }
+                }
+                if (-not $FoundRDWeb) { throw 'RDWeb application not found.' }
+                if (-not $Published) { [pscustomobject]@{Kind='HTML5'; Status='Absent'; Reason='No production or test web client mapping or folder found'} }
+            }
+            finally { $Manager.Dispose() }
+        }
+        catch { [pscustomobject]@{Kind='HTML5'; Status='Error'; Reason='Unable to complete published web client inspection'} }
+    }
+    if ($CheckListener) {
+        try {
+            $Rows = @(Get-CimInstance -Namespace 'root/cimv2/TerminalServices' -ClassName Win32_TSGeneralSetting -Filter "TerminalName='RDP-Tcp'" -ErrorAction Stop)
+            if ($Rows.Count -ne 1) { throw 'Expected exactly one RDP-Tcp listener.' }
+            $Row = $Rows[0]
+            $Hash = ([string]$Row.SSLCertificateSHA1Hash -replace '[\s\u200e\u200f]','').ToUpperInvariant()
+            $HashType = [int]$Row.SSLCertificateSHA1HashType
+            $Cert = $null
+            if ($Hash -match '^[0-9A-F]{40}$') {
+                foreach ($Store in @('My','Remote Desktop')) {
+                    $Path = "Cert:\LocalMachine\$Store\$Hash"
+                    if (Test-Path -LiteralPath $Path -ErrorAction Stop) { $Cert = Get-Item -LiteralPath $Path -ErrorAction Stop; break }
+                }
+            }
+            [pscustomobject]@{Kind='Listener'; Label='RDP-Tcp'; Status='Found'; Thumbprint=$Hash; HashType=$HashType; Certificate=(Convert-ProbeCert $Cert)}
+        }
+        catch { [pscustomobject]@{Kind='Listener'; Status='Error'; Reason='Unable to query RDP-Tcp listener or assigned certificate'} }
+    }
+}
+function Invoke-DependencyChecks {
+    param($Members, $Computer, [bool]$Web)
+    $LocalName = if ($Computer.PartOfDomain) { '{0}.{1}' -f $Computer.DNSHostName,$Computer.Domain } else { [string]$Computer.DNSHostName }
+    $Targets = @{}
+    $LocalSession = $false
+    try {
+        $Feature = Get-WindowsFeature -Name RDS-RD-Server -ErrorAction Stop
+        if (-not $Feature) { throw 'Session Host feature query empty.' }
+        $LocalSession = [bool]$Feature.Installed
+    }
+    catch { Add-Issue 'Dependency discovery: local Session Host role could not be established.' }
+    if ($Web -or $LocalSession) { $Targets[$LocalName] = @{Web=$Web; Listener=$LocalSession; Local=$true} }
+    foreach ($Member in @($Members | Where-Object { $_ })) {
+        $MemberWeb = @($Member.Roles) -contains 'RDS-WEB-ACCESS'
+        $MemberSession = @($Member.Roles) -contains 'RDS-RD-SERVER'
+        $Server = [string]$Member.Server
+        if ([string]::IsNullOrWhiteSpace($Server)) {
+            if ($MemberWeb -or $MemberSession) { Add-Issue 'Dependency discovery: member server name missing.' }
+            continue
+        }
+        $IsLocal = $Server -eq $LocalName -or $Server -eq [string]$Computer.DNSHostName
+        if (-not $IsLocal) {
+            $script:RemoteMembers += $Server
+            Write-Log "[REMOTE MEMBER] Server=$Server Roles=$($Member.Roles -join ',') LocalCertificateState=NotEvaluated"
+            continue
+        }
+        if (-not ($MemberWeb -or $MemberSession)) { continue }
+        $Server = $LocalName
+        if (-not $Targets.ContainsKey($Server)) { $Targets[$Server] = @{Web=$false; Listener=$false; Local=$IsLocal} }
+        $Targets[$Server].Web = $Targets[$Server].Web -or $MemberWeb
+        $Targets[$Server].Listener = $Targets[$Server].Listener -or $MemberSession
+    }
+    if (-not $Targets.Count) { Write-Log '[DEPENDENCY] No applicable RD Web or Session Host roles found.'; return }
+    foreach ($Server in ($Targets.Keys | Sort-Object)) {
+        $Target = $Targets[$Server]
+        Write-Log "[DEPENDENCY] Server=$Server Local=$($Target.Local) HTML5=$($Target.Web) Listener=$($Target.Listener)"
+        try {
+            $Rows = @(& $script:DependencyProbe $Target.Web $Target.Listener)
+        }
+        catch { Add-Issue "Dependency discovery: unable to query local server $Server; Category=$($_.CategoryInfo.Category) ErrorId=$($_.FullyQualifiedErrorId)"; continue }
+        foreach ($Kind in @('HTML5','Listener')) {
+            if (($Kind -eq 'HTML5' -and -not $Target.Web) -or ($Kind -eq 'Listener' -and -not $Target.Listener)) { continue }
+            $Items = @($Rows | Where-Object Kind -eq $Kind)
+            if (-not $Items.Count) { Add-Issue "Dependency discovery: $Server $Kind returned no results."; continue }
+            if ($Kind -eq 'Listener' -and $Items.Count -ne 1) { Add-Issue "Dependency discovery: $Server returned ambiguous listener results."; continue }
+            foreach ($Item in $Items) {
+                $Name = "${Kind}[$Server/$($Item.Label)]"
+                if ($Item.Status -eq 'Error') { Add-Issue "$Name - $($Item.Reason)"; continue }
+                if ($Item.Status -eq 'Absent' -and $Kind -eq 'HTML5') { Write-Log "[SKIP] $Server HTML5 not deployed: $($Item.Reason)"; continue }
+                if ($Item.Status -ne 'Found') { Add-Issue "$Name - unrecognized discovery status"; continue }
+                $Thumb = Normalize-Thumbprint $Item.Thumbprint
+                if ($Kind -eq 'HTML5') {
+                    Write-Log "[HTML5] Server=$Server Client=$($Item.Label) CertFile=$($Item.Path) Thumbprint=$Thumb"
+                    Add-Assignment $Name $Thumb $Item.Certificate 'HTML5BrokerCert'
+                    continue
+                }
+                $Type = [int]$Item.HashType
+                Write-Log "[LISTENER] Server=$Server Terminal=$($Item.Label) HashType=$Type Thumbprint=$Thumb"
+                if ($Type -notin @(1,2,3)) { Add-Issue "$Name - invalid or unknown certificate assignment type"; continue }
+                if ($Type -eq 1 -and $Thumb -ne $script:TargetThumb -and $LegacyThumbprints -notcontains $Thumb -and -not (Test-MMEIdentity $Item.Certificate)) {
+                    Write-Log "[SKIP] $Name default self-signed certificate; preserve Windows management"
+                    continue
+                }
+                if ($Type -in @(1,2)) {
+                    if ($Thumb -eq $script:TargetThumb -and $Item.Certificate -and $Item.Certificate.HasPrivateKey) { Add-Assignment $Name $Thumb $Item.Certificate 'ListenerManaged'; continue }
+                    if ($LegacyThumbprints -contains $Thumb -or (Test-MMEIdentity $Item.Certificate)) { Add-Issue "$Name - MME certificate is Windows or policy managed; renewal requires management-owner review"; continue }
+                    if (-not $Thumb -or -not $Item.Certificate) { Add-Issue "$Name - managed listener certificate identity could not be established"; continue }
+                    Write-Log "[SKIP] $Name unrelated managed certificate; preserve existing management"
+                    continue
+                }
+                if ($Thumb -eq $script:TargetThumb -and (-not $Item.Certificate -or -not $Item.Certificate.HasPrivateKey)) { Add-Issue "$Name - current listener certificate missing or private key unavailable"; continue }
+                Add-Assignment $Name $Thumb $Item.Certificate 'RDPListener'
+            }
+        }
+    }
 }
 
 function Invoke-Evaluation {
     New-Item -Path $LogRoot -ItemType Directory -Force -ErrorAction Stop | Out-Null
-    Write-Log "[START] Build=2026.12.16-pilot4 Computer=$env:COMPUTERNAME Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name) PS=$($PSVersionTable.PSVersion)"
+    Write-Log "[START] Build=2026.12.16-pilot6 Computer=$env:COMPUTERNAME Context=$([Security.Principal.WindowsIdentity]::GetCurrent().Name) PS=$($PSVersionTable.PSVersion)"
     if (-not [Environment]::Is64BitProcess) { throw 'Native 64-bit PowerShell required.' }
     Import-Module ServerManager -ErrorAction Stop
     $Features = @(Get-WindowsFeature -Name RDS-Gateway,RDS-Web-Access,RDS-Connection-Broker -ErrorAction Stop)
@@ -379,6 +569,7 @@ function Invoke-Evaluation {
         }
         catch { Add-Issue "RD Web binding discovery: $($_.Exception.Message)" }
     }
+    Invoke-DependencyChecks -Members $Members -Computer $Computer -Web $Web
     # Record HTTP.sys only. Never use port 3392 or other unowned bindings as a trigger.
     try {
         $Http = @(& netsh.exe http show sslcert 2>&1)
@@ -407,7 +598,8 @@ try {
     $FinalMessage = Complete-Evaluation
 }
 catch {
-    $FinalMessage = "ERROR | Evaluation finalization failed RunID=$RunID"
+    Write-Log 'ERROR | Evaluation finalization failed; count unavailable.'
+    $FinalMessage = 'ERROR | ?/?'
 }
 Write-Output $FinalMessage
 exit 0
