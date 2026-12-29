@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 # NAME: AUTOMATION - SentinelOne Site Provisioning Form
 # AUTHORED BY: Cogan Goldwater
 # TYPE: Technician-Initiated Provisioning Request / Manifest Generation
@@ -12,7 +12,8 @@
 #   location, gathers a name, selected groups, fixed membership types and required
 #   dynamic LAN CIDRs. Locations are naming prefixes only; all groups are site-level.
 #   Protected groups remain pinned. Records standard licensing,
-#   site-wide Roaming Devices, inherited policies and Ninja mapping/deployment intent.
+#   site-wide Roaming Devices and Home Devices, inherited policies and Ninja mapping/deployment intent.
+#   Home Devices uses a custom copy of the inherited policy with automatic isolation off.
 #   Writes one site-named, validated JSON request to C:\MME\CS; may replace the
 #   previous request for the same site ONLY after the user confirms. Does NOT modify SentinelOne,
 #   retrieve credentials, change NinjaOne custom fields, or transfer the JSON
@@ -32,7 +33,7 @@ $ProgressPreference = 'SilentlyContinue'
 $script:LogPath = 'C:\MME\AutoLogs\SentinelOne_Site_Provisioning_Form.log'
 $script:ManifestFolder = 'C:\MME\CS'
 $script:ManifestPath = $null
-$script:Schema = 'MME.S1.SiteProvisioningRequest.v5'
+$script:Schema = 'MME.S1.SiteProvisioningRequest.v7'
 $script:AccountName = 'MME-NinjaOne Clients'
 $script:CurrentStage = 'Initialize'
 $script:FormSaved = $false
@@ -168,7 +169,7 @@ function Validate-LocationOverlap {
 }
 
 function Update-GroupPreview {
-    $total = 1; $dynamic = 0 # Required site-wide Roaming Devices group
+    $total = 2; $dynamic = 0 # Roaming Devices and Home Devices
     for ($i = 0; $i -lt [int]$script:LocationCount.Value -and $i -lt $script:Cards.Count; $i++) {
         $entry = $script:Cards[$i]
         $localTotal = 0; $localDynamic = 0
@@ -181,7 +182,7 @@ function Update-GroupPreview {
         $entry.Panel.Text = "LOCATION $($i+1) | $localTotal groups + $localDynamic saved filters"
         $total += $localTotal; $dynamic += $localDynamic
     }
-    $script:CountPreview.Text = "Creates $total groups (includes Roaming) and $dynamic filters"
+    $script:CountPreview.Text = "Creates $total groups (includes Roaming and Home) and $dynamic filters"
 }
 
 function New-LocationCard {
@@ -247,7 +248,7 @@ function Sync-LocationCount {
 }
 
 try {
-    Write-PlaybookLog 'START | S1 location-based provisioning form | ManifestOnly=True | Schema=MME.S1.SiteProvisioningRequest.v5 | UserContext=CurrentLoggedOnUser'
+    Write-PlaybookLog 'START | S1 location-based provisioning form | ManifestOnly=True | Schema=MME.S1.SiteProvisioningRequest.v7 | UserContext=CurrentLoggedOnUser'
     Write-PlaybookLog ("CONTEXT | Computer=$env:COMPUTERNAME User=$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)")
     if ($script:LogFailure) { throw "Logging directory is not writable: $script:LogFailure" }
 
@@ -342,7 +343,7 @@ try {
     $script:LocationContainer.Padding = [System.Windows.Forms.Padding]::new(6)
     $standardLabel = New-Object System.Windows.Forms.Label
     $standardLabel.Dock = 'Fill'
-    $standardLabel.Text = "Paid | Endpoint Security - Complete | Unlimited agents | Roaming Devices: Pinned, inherited`r`nNinja mapping required | Deployment daily 10:00 | Conflict audit required before enablement"
+    $standardLabel.Text = "Paid | Endpoint Security - Complete | Unlimited agents | Home Devices pinned, custom policy, auto-isolation off`r`nNinja mapping required | Deployment daily 10:00 | Conflict audit required before enablement"
     $layout.Controls.Add($standardLabel,0,3)
     $layout.Controls.Add($script:LocationContainer,0,4)
 
@@ -420,7 +421,8 @@ try {
             Validate-LocationOverlap -Selections $selections.ToArray()
             $siteGroups = New-Object 'System.Collections.Generic.List[object]'
             $siteGroups.Add([ordered]@{groupName='Roaming Devices'; membership='Pinned'; assignmentMode='Manual'; policyInheritance='Inherit'})
-            $dynamicCount = 0; $pinnedCount = 1 # Site-wide Roaming Devices
+            $siteGroups.Add([ordered]@{groupName='Home Devices'; membership='Pinned'; assignmentMode='Manual'; policyInheritance='Custom'; automaticNetworkIsolation=$false})
+            $dynamicCount = 0; $pinnedCount = 2 # Roaming Devices and Home Devices
             foreach ($selection in $selections) {
                 foreach ($group in $selection.DynamicGroups) { $siteGroups.Add($group) }
                 foreach ($group in $selection.PinnedGroups) { $siteGroups.Add($group) }
@@ -502,6 +504,7 @@ try {
                 [string]$roundTrip.requestId -cne $requestId -or
                 [string]$roundTrip.target.siteName -cne $siteName -or
                 [string]$roundTrip.ninja.organizationLookup -cne 'ExactSiteName' -or
+                @($roundTrip.siteGroups | Where-Object { $_.groupName -ceq 'Home Devices' -and $_.policyInheritance -ceq 'Custom' -and -not $_.standard -and -not $_.overrideName -and $_.automaticNetworkIsolation -is [bool] -and -not $_.automaticNetworkIsolation }).Count -ne 1 -or
                 @($roundTrip.siteGroups).Count -ne ($dynamicCount + $pinnedCount) -or
                 @($roundTrip.siteGroups | Where-Object { $_.membership -eq 'Dynamic' }).Count -ne $dynamicCount -or
                 @($roundTrip.siteGroups | Where-Object { $_.membership -eq 'Pinned' }).Count -ne $pinnedCount -or
@@ -521,7 +524,7 @@ try {
             $script:UnresolvedFailure = $false
             $script:LastFailure = ''
             [void][System.Windows.Forms.MessageBox]::Show(
-                "Manifest saved successfully.`r`n`r`nSite: $siteName`r`nNinja organization: exact site name match (broker preflight)`r`nLocations: $locationCount`r`nDynamic groups: $dynamicCount`r`nPinned groups: $pinnedCount`r`nSaved filters requested: $dynamicCount`r`nSource Ninja Device ID: enter on 9800 script`r`n`r`n$script:ManifestPath`r`n`r`nNo SentinelOne changes or NinjaOne field uploads were made.",
+                "Manifest saved successfully.`r`n`r`nSite: $siteName`r`nNinja organization: exact site name match (broker preflight)`r`nLocations: $locationCount`r`nDynamic groups: $dynamicCount`r`nPinned groups: $pinnedCount`r`nHome Devices: custom policy, isolation off, no future inheritance.`r`nSaved filters requested: $dynamicCount`r`nSource Ninja Device ID: enter on 9800 script`r`n`r`n$script:ManifestPath`r`n`r`nNo SentinelOne changes or NinjaOne field uploads were made.",
                 'Manifest Saved','OK','Information')
             $form.Close()
         } catch {
