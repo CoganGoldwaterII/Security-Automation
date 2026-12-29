@@ -1,51 +1,38 @@
-﻿<#
-NAME: AUTOMATION - SentinelOne Site Provisioning
-AUTHORED BY:
-TYPE: AUTOMATION
-SCOPE: Windows
-VARIABLES:
-Required: None
-Optional: None
-OUTPUT TOKENS: RESULT | NO_ACTION | ERROR
-CUSTOM FIELDS:
-Reads: configured NinjaOne secure custom field
-Writes: None
-LOGGING PATH: C:\Automation\Logs\S1_Site_Provisioning.log
-DESCRIPTION: Provision new, inherited SentinelOne sites with paid Complete unlimited licensing,
-site-scoped CIDR/device-type saved filters, pinned and dynamic groups, protected overrides,
-and server-first dynamic ranks. Read-only LAN matching controls must pass before site creation.
-Run as SYSTEM on an authorized NinjaOne credential broker only, using Windows PowerShell 5.1.
-Input: C:\Automation\Requests\SentinelOne_Site_Provisioning_Request_*.json. Archive verified requests.
-Resume only exact journal-owned active empty sites. Never adopt by name, delete, reactivate,
-or create a site if any matching non-deleted record exists. Deleted records do not block creation.
-Ninja mapping/deployment is deferred.
-No custom-field writes. Always exit 0. Build: 2026.12.11-v7.
-PUBLIC COPY: Configure all REPLACE_ placeholders before running. Use the
-public manifest schema S1.SiteProvisioningRequest.v5 and matching configuration.
-Keep credentials in NinjaOne and 1Password; never insert secrets in this file.
-#>
+# ============================================================================
+# NAME: AUTOMATION - SentinelOne API Site Provisioning
+# AUTHORED BY: Cogan Goldwater
+# TYPE: AUTOMATION
+# SCOPE: Windows - Device 9800 - SYSTEM - PowerShell 5.1
+# VARIABLES: None
+# OUTPUT TOKENS: RESULT | NO_ACTION | ERROR
+# CUSTOM FIELDS: Reads: opServiceAccountToken | Writes: None
+# LOGGING PATH: C:\MME\AutoLogs\S1_Site_Provisioning.log
+# DESCRIPTION: Provisions SentinelOne sites, dynamic and pinned groups,
+# saved LAN filters, policy inheritance, protected configuration overrides,
+# and server-first group ranking using approved JSON manifests.
+# Home Devices alone uses a local policy with network quarantine disabled.
+# Validates configuration through API readback and archives completed requests.
+# Supports journal-based resumption of partially provisioned sites.
+# Prevents duplicate active site creation. Deleted site records do not block
+# provisioning. No automatic site deletion, reactivation, or adoption.
+# Ninja organization mapping and agent deployment are deferred.
+# Script build: 2026.12.29-v9
+# ============================================================================
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # CONFIG
-$AccountName = 'REPLACE_ACCOUNT_NAME'
-$Vault = 'REPLACE_VAULT_NAME'
-$OpField = 'REPLACE_NINJA_SECURE_FIELD'
+$AccountName = 'MME-NinjaOne Clients'
+$Vault = 'MME Automation'
+$OpField = 'opServiceAccountToken'
 $ItemName = 'SentinelOne'
-$ConsoleHost = 'REPLACE_CONSOLE_HOST'
-# Regex patterns for excluded sites, applied to the original name and to its
-# lowercase alphanumeric-only form, respectively. Use (?!) for no matches
-# only after explicitly reviewing the sites that should be protected.
-$ProtectedNamePattern = 'REPLACE_PROTECTED_NAME_REGEX'
-$ProtectedCompactPattern = 'REPLACE_PROTECTED_COMPACT_REGEX'
-# Deferred deployment intent only; this script does not schedule deployment.
-$ExpectedDeploymentTime = 'REPLACE_DEPLOYMENT_TIME'
-$Root = 'C:\Automation\Requests'
+$ConsoleHost = 'usea1-mmeconsulting.sentinelone.net'
+$Root = 'C:\MME\CS'
 $Archive = Join-Path $Root 'S1_Site_Provisioning_Completed'
 $Journal = Join-Path $Root 'S1_Site_Provisioning_State'
-$LogFile = 'C:\Automation\Logs\S1_Site_Provisioning.log'
+$LogFile = 'C:\MME\AutoLogs\S1_Site_Provisioning.log'
 $Api = '/web/api/v2.1'
 $script:Stage = 'Initialize'
 $script:OpToken = $null; $script:ApiToken = $null; $script:Headers = $null
@@ -53,8 +40,8 @@ $script:BaseUrl = $null; $script:AccountId = $null
 $script:LogFailed = $false
 $script:FilterProof = @{}
 $SourceDefinitions = @(
-    [pscustomobject]@{Kind='TerminalServer';SiteName='REPLACE_TERMINAL_TEMPLATE_SITE';GroupName='REPLACE_TERMINAL_TEMPLATE_GROUP';OverrideName='REPLACE_TERMINAL_OVERRIDE_NAME'},
-    [pscustomobject]@{Kind='XRay';SiteName='REPLACE_XRAY_TEMPLATE_SITE';GroupName='REPLACE_XRAY_TEMPLATE_GROUP';OverrideName='REPLACE_XRAY_OVERRIDE_NAME'}
+    [pscustomobject]@{Kind='TerminalServer';SiteName='About Faces and Braces (LehmanGrimes, Shawn)';GroupName='TerminalServers';OverrideName='MME-Termserver-Standards'},
+    [pscustomobject]@{Kind='XRay';SiteName='XYZTestCompany';GroupName='Test-XRay';OverrideName='MME-XRay-Standards'}
 )
 
 # HELPERS
@@ -118,12 +105,40 @@ function Connect-S1 {
     }
     Write-Log "AUTH_OK | Host=$ConsoleHost"
 }
+function Get-ValidationSummary {
+    param($Failure)
+    try {
+        $raw=[string]$Failure.ErrorDetails.Message
+        if (-not $raw) {
+            $stream=$Failure.Exception.Response.GetResponseStream()
+            $reader=[IO.StreamReader]::new($stream)
+            try { $raw=$reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        $payload=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        $parts=@(foreach ($entry in @($payload.errors)) {
+            foreach ($field in @('code','title','detail','message','field','validationErrors')) {
+                $v=$entry.$field
+                if ($null -eq $v) { continue }
+                if ($v -isnot [string]) { $v=ConvertTo-Json -InputObject $v -Compress -Depth 8 }
+                if ($v -match '(?i)password|secret|token|authorization|bearer|api.?key|credential|private.key') { continue }
+                $v=$v -replace '[A-Za-z0-9_+/=-]{40,}','[redacted]' -replace '[^\s]+@[^\s]+','[email]'
+                "$field=$(Safe-Text $v)"
+            }
+        })
+        if ($parts.Count) { return (Safe-Text ($parts -join ' ')) }
+    } catch { return 'Unavailable' }
+    return 'Unavailable'
+}
 function Invoke-S1 {
     param([ValidateSet('GET','POST','PUT')][string]$Method,[string]$Path,[AllowNull()][object]$Body=$null)
     Require ($Path.StartsWith($Api + '/')) 'Refusing non-v2.1 API path'
     if ($Method -ne 'GET') { Require (-not $script:LogFailed) 'Logging failure prevents further writes' }
     $request = @{Method=$Method;Uri="$script:BaseUrl$Path";Headers=$script:Headers;ContentType='application/json';ErrorAction='Stop';UseBasicParsing=$true;MaximumRedirection=0;TimeoutSec=90}
     if ($Method -ne 'GET') { $request.Body = ConvertTo-Json -InputObject $Body -Depth 80 -Compress }
+    if ($Method -eq 'PUT' -and $Path -match '/groups/[0-9]+/policy$') {
+        $request.ContentType='application/json; charset=utf-8'
+        $request.Body=[Text.Encoding]::UTF8.GetBytes($request.Body)
+    }
     $watch=[Diagnostics.Stopwatch]::StartNew()
     try { return Invoke-RestMethod @request }
     catch {
@@ -137,7 +152,9 @@ function Invoke-S1 {
                 if ($value -match '^[a-zA-Z0-9_-]{1,80}$') { $requestId=$value;break }
             }
         }
-        throw "SentinelOne $Method $($Path.Split('?')[0]) HTTP=$status Status=$statusName ElapsedMs=$($watch.ElapsedMilliseconds) RequestId=$requestId Stage=$script:Stage Body=Suppressed"
+        $summary='Suppressed'
+        if ($Method -eq 'PUT' -and $Path -match '/groups/[0-9]+/policy$') { $summary=Get-ValidationSummary $_ }
+        throw "SentinelOne $Method $($Path.Split('?')[0]) HTTP=$status Status=$statusName ElapsedMs=$($watch.ElapsedMilliseconds) RequestId=$requestId Stage=$script:Stage Validation=$summary"
     }
 }
 function Get-S1Paged {
@@ -199,7 +216,7 @@ function Get-LiveInheritance {
     param([ValidateSet('sites','groups')][string]$Resource,[string]$Id,[object]$Record)
     $state=Get-Inherits $Record
     if ($null -ne $state) { return $state }
-    # Group inventory is the authoritative readback used by the validated
+    # Group inventory is the authoritative readback used by the validated MME
     # inheritance automation. Group detail can omit inherits; policy can report
     # the effective ancestor rather than the immediate parent.
     if ($Resource -eq 'groups') {
@@ -235,9 +252,9 @@ function Ensure-Inheritance {
 }
 function Get-ProtectedSiteRule {
     param([string]$Name)
-    if ($Name -match $ProtectedNamePattern) { return $true }
+    if ($Name -match '(?i)(^|[^a-z0-9])(DC|MOS)($|[^a-z0-9])') { return $true }
     $compact = ($Name -replace '[^A-Za-z0-9]','').ToLowerInvariant()
-    return ($compact -match $ProtectedCompactPattern)
+    return ($compact -match 'dolphincloud|hosted')
 }
 function ConvertTo-CidrInfo {
     param([string]$Value)
@@ -253,7 +270,7 @@ function ConvertTo-CidrInfo {
 }
 function Assert-Request {
     param([object]$M)
-    Require ($M.schema -ceq 'S1.SiteProvisioningRequest.v5' -and $M.manifestType -ceq 'SentinelOneSiteProvisioningRequest') 'Unsupported manifest schema/type'
+    Require ($M.schema -ceq 'MME.S1.SiteProvisioningRequest.v7' -and $M.manifestType -ceq 'SentinelOneSiteProvisioningRequest') 'Unsupported manifest schema/type'
     $guid=[guid]::Empty
     Require ([guid]::TryParseExact([string]$M.requestId,'D',[ref]$guid) -and $guid -ne [guid]::Empty) 'Invalid request ID'
     Require ([string]$M.createdUtc -match 'Z$' -and [string]$M.expiresUtc -match 'Z$') 'UTC timestamp required'
@@ -266,13 +283,22 @@ function Assert-Request {
     Require ($M.target.parentAccount -ceq $AccountName -and $M.target.policyInheritance -ceq 'FromAccount' -and $M.defaultGroupPolicyInheritance -ceq 'Inherit') 'Invalid account or inheritance intent'
     Require ($M.target.licensing.licenseType -ceq 'Paid' -and $M.target.licensing.sku -ceq 'Endpoint Security - Complete' -and $M.target.licensing.totalAgents -ceq 'Unlimited') 'Invalid licensing intent'
     Require ($M.groupRanking.dynamicServersBeforeDynamicWorkstations -is [bool] -and $M.groupRanking.dynamicServersBeforeDynamicWorkstations) 'Invalid rank intent'
-    Require ($M.ninja.organizationLookup -ceq 'ExactSiteName' -and $M.ninja.mappingRequired -ceq $true -and $M.ninja.deployment.enabled -ceq $true -and $M.ninja.deployment.frequency -ceq 'Daily' -and $M.ninja.deployment.time -ceq $ExpectedDeploymentTime -and $M.ninja.deployment.conflictAuditRequired -ceq $true) 'Invalid deferred Ninja intent'
-    Require ($M.siteGroups -is [array] -and @($M.siteGroups).Count -ge 2) 'Missing site group collection'
-    $names=@{}; $filters=@{}; $ranges=@{Workstation=@();Server=@()}; $roaming=0
+    Require ($M.ninja.organizationLookup -ceq 'ExactSiteName' -and $M.ninja.mappingRequired -ceq $true -and $M.ninja.deployment.enabled -ceq $true -and $M.ninja.deployment.frequency -ceq 'Daily' -and $M.ninja.deployment.time -ceq '10:00' -and $M.ninja.deployment.conflictAuditRequired -ceq $true) 'Invalid deferred Ninja intent'
+    Require ($M.siteGroups -is [array] -and @($M.siteGroups).Count -ge 3) 'Missing site group collection'
+    $names=@{}; $filters=@{}; $ranges=@{Workstation=@();Server=@()}; $roaming=0; $homeCount=0
     foreach ($g in $M.siteGroups) {
         $n=[string]$g.groupName
         Require (-not [string]::IsNullOrWhiteSpace($n) -and $n -ceq $n.Trim() -and $n -notmatch '[\x00-\x1f\\/:*?"<>|]' -and -not $names.ContainsKey($n) -and -not $filters.ContainsKey($n)) "Invalid/duplicate group name: $n"
         $names[$n]=$true
+        if ($n -ceq 'Home Devices') {
+            $homeCount++
+            $expected=[ordered]@{groupName='Home Devices'; membership='Pinned'; assignmentMode='Manual'; policyInheritance='Custom'; automaticNetworkIsolation=$false}
+            Require (@($g.PSObject.Properties).Count -eq $expected.Count) 'Unexpected Home Devices fields'
+            foreach ($key in $expected.Keys) {
+                Require ($null -ne $g.$key -and $g.$key.GetType() -eq $expected[$key].GetType() -and $g.$key -ceq $expected[$key]) "Invalid Home Devices field $key"
+            }
+            continue
+        }
         Require ($g.policyInheritance -ceq 'Inherit') "Non-inherited group: $n"
         if ($n -ceq 'Roaming Devices') {
             $roaming++
@@ -299,6 +325,7 @@ function Assert-Request {
             Require ($g.membership -ceq 'Pinned' -and $g.assignmentMode -ceq 'Manual' -and $g.standard -ceq $kind -and $g.overrideName -ceq $def.OverrideName -and -not $g.savedFilterName -and -not $g.lanCidrs -and -not $g.deviceType) "Invalid protected definition: $n"
         }
     }
+    Require ($homeCount -eq 1) 'Exactly one Home Devices group is required'
     Require ($roaming -eq 1) 'Exactly one Roaming Devices group is required'
 }
 function Get-GroupOverrides {
@@ -544,10 +571,96 @@ function Assert-Group {
     Require ($gid -match '^\d+$' -and $sid -match '^\d+$' -and [string]$Actual.name -ceq [string]$Spec.groupName) 'Group verification identity mismatch'
     $listed=Get-ExactlyOne @((Get-SiteGroups $sid)|Where-Object { [string]$_.id -ceq $gid -and [string]$_.name -ceq [string]$Spec.groupName }) 'group verification inventory record'
     Require ($listed.type -ieq $Spec.membership -and $listed.isDefault -eq $false) "Group membership mismatch: GroupId=$gid Name=$($Spec.groupName) Expected=$($Spec.membership) Observed=$($listed.type)"
-    Require ((Get-LiveInheritance groups $gid $listed) -eq $true) "Group inheritance mismatch: GroupId=$gid Name=$($Spec.groupName)"
+    if ($Spec.groupName -cne 'Home Devices') { Require ((Get-LiveInheritance groups $gid $listed) -eq $true) "Group inheritance mismatch: GroupId=$gid Name=$($Spec.groupName)" }
     $observedFilterId=if ($listed.PSObject.Properties.Name -contains 'filterId') { [string]$listed.filterId } else { [string]$Actual.filterId }
     if ($Spec.membership -ceq 'Dynamic') { Require ($observedFilterId -ceq $FilterId -and $FilterId -match '^\d+$') "Dynamic group filter ID mismatch: GroupId=$gid Expected=$FilterId Observed=$observedFilterId" }
     else { Require (-not $listed.filterId -and -not $Actual.filterId) "Pinned group unexpectedly has filter ID: GroupId=$gid" }
+}
+function Get-PolicyDifferences {
+    param($Before,$After)
+    $skip=@('id','createdAt','updatedAt','createdBy','updatedBy','inheritedFrom','networkQuarantineOn')
+    $keys=@(@($Before.PSObject.Properties.Name)+@($After.PSObject.Properties.Name) | Sort-Object -Unique)
+    foreach ($key in $keys) {
+        if ($key -in $skip) { continue }
+        if ($key -notin $Before.PSObject.Properties.Name -or $key -notin $After.PSObject.Properties.Name) { $key; continue }
+        $left=ConvertTo-Json -InputObject $Before.$key -Depth 80 -Compress
+        $right=ConvertTo-Json -InputObject $After.$key -Depth 80 -Compress
+        if ($left -cne $right) { $key }
+    }
+}
+
+function Get-HomeFingerprint {
+    param($Policy)
+    $settings=[ordered]@{}
+    foreach ($key in @($Policy.PSObject.Properties.Name | Sort-Object)) {
+        if ($key -notin @('id','createdAt','updatedAt','createdBy','updatedBy','inheritedFrom','networkQuarantineOn')) { $settings[$key]=$Policy.$key }
+    }
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((Get-ConfigJson $settings))))).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+function Confirm-HomePolicy {
+    param([string]$sid,[string]$gid,$State,[string]$StatePath,[ValidateSet('Resume','Apply','Final')]$Mode)
+    $ownedGroup=Get-ExactlyOne @($State.groups | Where-Object { $_.name -ceq 'Home Devices' -and [string]$_.id -ceq $gid }) 'journal Home Devices'
+    Require ($sid -match '^\d+$' -and $gid -match '^\d+$' -and [string]$State.siteId -ceq $sid) 'Invalid Home policy scope'
+    $null=Get-Group $gid $sid 'Home Devices'
+    $listed=Get-ExactlyOne @((Get-SiteGroups $sid) | Where-Object { [string]$_.id -ceq $gid }) 'Home Devices inventory'
+    Require ($listed.type -ieq 'pinned' -and $listed.isDefault -eq $false -and -not $listed.filterId) 'Invalid Home group'
+    Require (@(Get-GroupOverrides $gid).Count -eq 0) 'Unexpected Home Devices override'
+    $path="$Api/groups/$gid/policy"
+    $inherits=Get-LiveInheritance groups $gid $listed
+    $before=(Invoke-S1 GET $path).data
+    Require ($before.networkQuarantineOn -is [bool] -and @($before.PSObject.Properties).Count -gt 5) 'Incomplete Home policy'
+    $hash=Get-HomeFingerprint $before
+    if ($State.homeHash) { Require ($hash -ceq $State.homeHash) 'Home policy differs from journal baseline' }
+    if ($inherits -eq $false) {
+        Require ($State.homeHash -and $before.PSObject.Properties.Name -contains 'inheritedFrom' -and [string]::IsNullOrEmpty([string]$before.inheritedFrom) -and -not $before.networkQuarantineOn) 'Unverified custom Home policy'
+        Write-Log "HOME_VERIFIED Mode=$Mode GroupId=$gid Inherits=False NetworkQuarantineOn=False DirectOverrides=0 OtherSettingsChanged=0"
+        return
+    }
+    Require ($Mode -ne 'Final' -and -not $State.homeVerified -and $inherits -eq $true -and $before.inheritedFrom -in @('site','account')) 'Unexpected Home policy inheritance'
+    if ($Mode -eq 'Resume') { return }
+    Set-Stage 'SubmitNativeHomePolicy'
+    # Preserve the target policy, excluding identity and audit metadata.
+    $local=[ordered]@{}
+    foreach ($p in $before.PSObject.Properties) {
+        if ($p.Name -in @('id','createdAt','updatedAt','createdBy','updatedBy','accountId','siteId','groupId')) { continue }
+        $local[$p.Name]=$p.Value
+    }
+    $local['inheritedFrom']=$null
+    $local['networkQuarantineOn']=$false
+    $body=@{data=$local}
+    $wire=ConvertTo-Json -InputObject $body -Depth 80 -Compress
+    $check=(ConvertFrom-Json -InputObject $wire -ErrorAction Stop).data
+    Require ($check.networkQuarantineOn -is [bool] -and -not $check.networkQuarantineOn -and $check.PSObject.Properties.Name -contains 'inheritedFrom' -and $null -eq $check.inheritedFrom) 'Invalid serialized policy intent'
+    $delta=@(Get-PolicyDifferences $before $check | Where-Object { $_ -notin @('accountId','siteId','groupId') })
+    Require ($delta.Count -eq 0) "Unexpected outbound policy changes: $($delta -join ',')"
+    Write-Log "POLICY_REQUEST Build=v4 Fields=$($local.Count) InheritedFrom=null NetworkQuarantineOn=False"
+    $State.homeHash=$hash
+    $State.stage=$script:Stage
+    Write-State $State $StatePath
+    $agents=Invoke-S1 GET "$Api/agents?siteIds=$sid&groupIds=$gid&limit=1"
+    Require ($agents.data -is [array] -and $agents.data.Count -eq 0 -and -not $agents.pagination.nextCursor) 'Home group not confirmed empty'
+    $null=Invoke-S1 PUT $path $body
+    Set-Stage 'VerifyNativeGroupPolicy'
+    for ($i=0;$i -lt 6;$i++) {
+        if ($i) { Start-Sleep -Seconds 2 }
+        $post=(Invoke-S1 GET $path).data
+        $listed=Get-ExactlyOne @((Get-SiteGroups $sid) | Where-Object { [string]$_.id -ceq $gid }) 'Home Devices group'
+        $inherits=Get-LiveInheritance groups $gid $listed
+        $ok=($inherits -eq $false -and $post.networkQuarantineOn -is [bool] -and -not $post.networkQuarantineOn -and $post.PSObject.Properties.Name -contains 'inheritedFrom' -and [string]::IsNullOrEmpty([string]$post.inheritedFrom))
+        Write-Log "AFTER GroupId=$gid PolicyFlag=$($post.networkQuarantineOn) Inherits=$inherits InheritedFrom=$($post.inheritedFrom)"
+        if ($ok) { break }
+    }
+    Require ($null -ne $post) 'Policy readback missing'
+    $changed=@(Get-PolicyDifferences $before $post)
+    if ($changed.Count) {
+        foreach ($key in $changed) { Write-Log "REVIEW ChangedField=$key" }
+        throw "Unexpected policy differences: $($changed -join ',')"
+    }
+    Require $ok 'Expected custom group policy with network quarantine disabled'
+    Require ((Get-HomeFingerprint $post) -ceq $hash -and @(Get-GroupOverrides $gid).Count -eq 0) 'Home policy verification failed'
+    Write-Log "HOME_APPLIED GroupId=$gid NetworkQuarantineOn=False OtherSettingsChanged=0"
 }
 function Write-State {
     param([object]$State,[string]$Path)
@@ -601,6 +714,7 @@ function Assert-ResumeInventory {
         $g=Get-Group $gid $SiteId $gn
         $fid='';if($spec.membership -ceq 'Dynamic') {$fid=[string]$filterByName[[string]$spec.savedFilterName]}
         Assert-Group $g $spec $fid
+        if ($gn -ceq 'Home Devices') { Confirm-HomePolicy $SiteId $gid $State '' Resume }
         $groupById[$gid]=$spec
         $all=@(Get-GroupOverrides $gid);$direct=@(Get-DirectOverrides $all $gid)
         $recorded=@($State.overrides|Where-Object groupId -ceq $gid)
@@ -618,7 +732,7 @@ function Invoke-Provision {
     param([object]$Request,[object[]]$Sites,[object]$License,[hashtable]$Templates)
     $m=$Request.Manifest; $name=[string]$m.target.siteName; $rid=[string]$m.requestId
     $statePath=Join-Path $Journal "$rid.json"
-    $state=[ordered]@{requestId=$rid;siteName=$name;sha256=$Request.Hash;status='STARTED';siteId=$null;groups=@();filters=@();overrides=@();stage='Preflight';updatedUtc=[DateTime]::UtcNow.ToString('o')}
+    $state=[ordered]@{requestId=$rid;siteName=$name;sha256=$Request.Hash;status='STARTED';homeHash='';homeVerified=$false;siteId=$null;groups=@();filters=@();overrides=@();stage='Preflight';updatedUtc=[DateTime]::UtcNow.ToString('o')}
     $owned=$false
     try {
         Set-Stage 'PreflightRequest'
@@ -719,6 +833,12 @@ function Invoke-Provision {
                 Ensure-Inheritance groups $gid $sid $gn
             }
             Assert-Group (Get-Group $gid $sid $gn) $spec $fid
+            if ($gn -ceq 'Home Devices') {
+                Set-Stage 'PrepareHomePolicy'
+                Confirm-HomePolicy $sid $gid $state $statePath Apply
+                $state.homeVerified=$true
+                Write-State $state $statePath
+            }
             $ids[$gn]=$gid
             Write-Log "GROUP_VERIFIED | SiteId=$sid GroupId=$gid Name=$gn Type=$($spec.membership)"
             Set-Stage "VerifyOrCreateOverride:$gn"
@@ -783,6 +903,7 @@ function Invoke-Provision {
         foreach($spec in $m.siteGroups) {
             $gn=[string]$spec.groupName;$gid=$ids[$gn];$fid=[string]$filterIds[$gn]
             $g=Get-Group $gid $sid $gn;Assert-Group $g $spec $fid
+            if ($gn -ceq 'Home Devices') { Confirm-HomePolicy $sid $gid $state $statePath Final }
             if ($fid) {
                 $f=Get-ExactlyOne @($finalFilters|Where-Object id -ceq $fid) 'final filter'
                 Assert-Filter $f $spec $sid $fid
@@ -818,22 +939,13 @@ $final='ERROR | Stage=Initialize';$mutex=$null;$locked=$false
 $found=0;$completed=0;$failed=0;$groups=0;$filters=0;$overrides=0
 try {
     $null=New-Item -ItemType Directory -Path (Split-Path -Parent $LogFile) -Force
-    Write-Log 'START | SentinelOne provisioning | ScriptBuild=2026.12.11-v7 | NinjaMapping=DEFERRED'
+    Write-Log 'START | SentinelOne provisioning | ScriptBuild=2026.12.29-v9 | NinjaMapping=DEFERRED'
     Set-Stage 'VerifyExecutionContext'
-    # Fail closed when the public configuration has not been populated.
-    $requiredConfig=@($AccountName,$Vault,$OpField,$ItemName,$ConsoleHost,$ProtectedNamePattern,$ProtectedCompactPattern,$ExpectedDeploymentTime)
-    foreach ($def in $SourceDefinitions) { $requiredConfig+=@($def.SiteName,$def.GroupName,$def.OverrideName) }
-    foreach ($value in $requiredConfig) {
-        Require (-not [string]::IsNullOrWhiteSpace([string]$value) -and [string]$value -notmatch '^REPLACE_') 'Public configuration is incomplete; review CONFIG before running'
-    }
-    Require ($ExpectedDeploymentTime -match '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$') 'Expected deployment time must be HH:mm'
-    $null=[regex]::new($ProtectedNamePattern)
-    $null=[regex]::new($ProtectedCompactPattern)
-    Require ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18') 'Must run as SYSTEM on an authorized NinjaOne broker'
+    Require ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18') 'Must run as SYSTEM on Ninja device 9800'
     Require ($null -ne (Get-Command 'Ninja-Property-Get' -ErrorAction SilentlyContinue)) 'Ninja broker context is required'
     # The validated broker uses the device-scoped secure field; no undocumented
     # Ninja environment device-ID variable is used. Restrict execution in Ninja.
-    $mutex=New-Object Threading.Mutex($false,'Global\S1_Site_Provisioning')
+    $mutex=New-Object Threading.Mutex($false,'Global\MME_S1_Site_Provisioning')
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     Require $locked 'Another provisioning execution is active'
     $null=New-Item -ItemType Directory -Path $Root,$Archive,$Journal -Force
