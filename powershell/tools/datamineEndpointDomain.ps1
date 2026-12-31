@@ -1,30 +1,31 @@
 # ============================================================================
 # NAME: AUTOMATION - Datamine Endpoint Push Sync
 # AUTHORED BY: Cogan Goldwater
-# TYPE: Remediation / Scheduled Incremental Synchronization
-# SCOPE: NinjaOne-selected domain-joined Windows workstations; Windows Server SMB storage
-# VARIABLES: None
-# OUTPUT TOKENS: RESULT, NO_ACTION, ERROR
-# CUSTOM FIELDS: None
+# TYPE: AUTOMATION
+# SCOPE: Domain-joined Windows workstations | Windows PowerShell 5.1 (64-bit) | NinjaOne Preferred Domain Admin | Windows Server SMB
+# VARIABLES:
+#   Required: None
+#   Optional: None
+# OUTPUT TOKENS: RESULT | NO_ACTION | ERROR
+# CUSTOM FIELDS: Reads: None | Writes: None
 # LOGGING PATH: C:\MME\AutoLogs\Datamine_Sync.log
-# DESCRIPTION: Discover Windows servers in the endpoint's AD domain. Select
-#              the sole server or prefer the writable DC when multiple servers
-#              exist. When multiple DCs exist, require one DC in the local AD
-#              site; refuse an ambiguous destination. Use C$ to validate and
-#              create C:\MME\Datamines with restricted permissions as needed.
-#              No share creation, drive mapping, or Practice Documents
-#              dependency. Non-domain endpoints and NAS are outside this pilot.
-#              Collect approved local profile folders incrementally; export
-#              Chrome, Edge, Brave and Firefox bookmarks to verified HTML.
-#              Write local and repository metadata and bookmark manifests.
-#              Preserve existing ACLs, verified copy and cleanup behavior.
-#              No browser password collection, source changes, network
-#              provisioning or scheduled tasks. Always exits 0; no custom fields.
+# DESCRIPTION:
+#   Scheduled incremental synchronization (approved combined evaluation and
+#   execution). Discover AD Windows servers, select the sole server or the
+#   writable DC, and require an unambiguous local-site DC when multiple exist.
+#   Validate/create C:\MME\Datamines through C$ with restricted permissions.
+#   Collect approved local user and Public data folders, selected Office and
+#   Outlook AppData files, and verified Chrome, Edge, Brave and Firefox
+#   bookmark HTML. Preserve the source-relative layout and verify both manifests.
+#   No raw Outlook profiles, registry exports, account/authentication files,
+#   OST caches, unrestricted AppData, browser passwords, directory redirection,
+#   source changes, network provisioning, or NAS/workgroup support.
+#   No endpoint configuration remediation or ledger changes. Always exits 0.
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$ScriptBuild = '2026.12.31-endpoint-v7'
+$ScriptBuild = '2026.12.31-endpoint-v8'
 $LogPath = 'C:\MME\AutoLogs\Datamine_Sync.log'
 $RunId = [guid]::NewGuid().ToString('N')
 # Reserved internally for the prior dedicated SMB implementation.
@@ -99,7 +100,20 @@ $SourceManifestPath = 'C:\MME\CS\Datamine_Source_Manifest.csv'
 $DestinationManifestPath = 'NotResolved'
 $Manifest = @{ Status='NOT_RUN'; Written=$false; SourceWritten=$false; DestinationWritten=$false; SourceFiles=0; DestinationFiles=0; Matched=0; Missing=0; Mismatched=0; MissingDirs=0; DestinationOnly=0; StageDirs=0; StageFiles=0; Errors=0 }
 $Affected = @{}
-$Targets = @('Desktop','Documents','Downloads','Pictures')
+# The original four folders retain their missing-folder reporting. Other
+# standard folders and Office data are optional; absent folders are normal.
+$RequiredTargets = @('Desktop','Documents','Downloads','Pictures')
+$Targets = @($RequiredTargets + @('Music','Videos','Favorites','Contacts','Links','Saved Games','Searches','3D Objects'))
+$PublicTargets = @('Desktop','Documents','Downloads','Pictures','Music','Videos')
+$OfficeTargets = @(
+    [pscustomobject]@{Path='AppData\Roaming\Microsoft\Signatures'; Required=$false; Public=$false; FilePolicy='Signature'; Recurse=$true}
+    [pscustomobject]@{Path='AppData\Roaming\Microsoft\Templates'; Required=$false; Public=$false; FilePolicy='Template'; Recurse=$true}
+    [pscustomobject]@{Path='AppData\Roaming\Microsoft\UProof'; Required=$false; Public=$false; FilePolicy='Dictionary'; Recurse=$true}
+    [pscustomobject]@{Path='AppData\Roaming\Microsoft\Outlook'; Required=$false; Public=$false; FilePolicy='OutlookSettings'; Recurse=$false}
+    [pscustomobject]@{Path='AppData\Local\Microsoft\Outlook'; Required=$false; Public=$false; FilePolicy='OutlookPST'; Recurse=$false}
+    [pscustomobject]@{Path='AppData\Local\Microsoft\Forms'; Required=$false; Public=$false; FilePolicy='OutlookForms'; Recurse=$true}
+)
+$CollectionProfiles = @()
 $Mutex = $null
 $OwnMutex = $false
 $AdminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -237,6 +251,75 @@ function Convert-ProfilePath([string]$Path) {
         if (Test-UnsafeSource $Item) { throw 'Unsafe profile path.' }
     }
     return $Current
+}
+# Resolve only approved targets. Check intermediate source path components
+# (especially AppData ancestors) before accessing a deeper directory.
+function Get-CollectionSpecs($Profile) {
+    if ($Profile.IsPublic) {
+        foreach ($Folder in $PublicTargets) {
+            [pscustomobject]@{Path=$Folder; Required=$false; Public=$true; FilePolicy='All'; Recurse=$true}
+        }
+        return
+    }
+    foreach ($Folder in $Targets) {
+        [pscustomobject]@{Path=$Folder; Required=($Folder -in $RequiredTargets); Public=$false; FilePolicy='All'; Recurse=$true}
+    }
+    $OfficeTargets
+}
+function Get-CollectionSource([string]$ProfileRoot,$Spec) {
+    $Parts = $Spec.Path.Split('\')
+    $Current = $ProfileRoot
+    for ($I=0; $I -lt $Parts.Count; $I++) {
+        $Current = Join-FsPath $Current $Parts[$I]
+        $Item = Get-ExistingItem $Current
+        if ($null -eq $Item) {
+            if ($Spec.Required -and $I -eq ($Parts.Count-1)) { return $Current }
+            return $null
+        }
+        if ($I -lt ($Parts.Count-1)) {
+            Assert-Normal $Item $true
+            if (Test-UnsafeSource $Item) { throw "Unsafe collection ancestor: $Current" }
+        }
+    }
+    # The existing sync/manifest routines validate the leaf itself.
+    return $Current
+}
+function Ensure-CollectionParents([string]$DestinationRoot,$Spec) {
+    $Parts = $Spec.Path.Split('\')
+    $Current = $DestinationRoot
+    for ($I=0; $I -lt ($Parts.Count-1); $I++) {
+        $Current = Join-FsPath $Current $Parts[$I]
+        Ensure-PrivateDirectory $Current
+    }
+}
+function Test-CollectionFile([string]$Name,[string]$Policy) {
+    if ($Policy -eq 'All') { return $true }
+    $Ext = [IO.Path]::GetExtension($Name)
+    switch ($Policy) {
+        'Signature' {
+            return ($Ext -in @('.htm','.html','.rtf','.txt','.css','.xml','.png','.jpg','.jpeg','.jfif','.gif','.bmp','.svg','.ico','.webp','.emf','.wmf','.mso','.thmx'))
+        }
+        'Template' {
+            return ($Ext -in @('.oft','.dot','.dotx','.dotm','.xlt','.xltx','.xltm','.pot','.potx','.potm','.thmx'))
+        }
+        'Dictionary' {
+            return ($Ext -in @('.dic','.lex','.exc','.acl'))
+        }
+        'OutlookSettings' {
+            # Outlook.xml is the conventional default-profile Navigation Pane
+            # file, not the registry mail profile. Other XML names are not
+            # collected because they can include account/autodiscover data.
+            # Credentials, caches and identity stores are not collected.
+            return ($Name -in @('Outlprnt','Outlook.xml') -or $Ext -in @('.srs','.rwz','.oft','.pst','.fav'))
+        }
+        'OutlookPST' {
+            return ($Ext -eq '.pst')
+        }
+        'OutlookForms' {
+            return ($Ext -in @('.oft','.frm','.frx','.fdm','.cfg'))
+        }
+        default { throw "Unrecognized collection file policy: $Policy" }
+    }
 }
 function Get-RepositoryFreeBytes {
     [UInt64]$Available=0; [UInt64]$Total=0; [UInt64]$TotalFree=0
@@ -401,7 +484,7 @@ function Invoke-CopyBatch([string]$Source,[string]$Destination,[object[]]$Files,
         }
     }
 }
-function Sync-Directory([string]$Source,[string]$Destination,[string]$Label) {
+function Sync-Directory([string]$Source,[string]$Destination,[string]$Label,[string]$FilePolicy='All',[bool]$Recurse=$true) {
     try {
         $SourceItem = Get-ExistingItem $Source
         if ($null -eq $SourceItem) { $Stats.Missing++; $script:Warnings++; Write-Log WARN "SOURCE_MISSING Target=$Label Path=$Source"; return }
@@ -414,6 +497,8 @@ function Sync-Directory([string]$Source,[string]$Destination,[string]$Label) {
     $BatchChars = 0
     foreach ($Item in $Entries) {
         if ($Item.InventoryError) { Record-Issue $Label $Item.FullName $Item.InventoryError; continue }
+        if ($Item.PSIsContainer -and -not $Recurse) { continue }
+        if (-not $Item.PSIsContainer -and -not (Test-CollectionFile $Item.Name $FilePolicy)) { continue }
         if ($Item.PSIsContainer -and ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $Label.EndsWith('\Documents',[StringComparison]::OrdinalIgnoreCase) -and $Item.Name -in @('My Music','My Pictures','My Videos')) {
             $Stats.ExpectedSkips++
             Write-Log INFO "COMPATIBILITY_LINK_SKIPPED Target=$Label Path=$($Item.FullName)"
@@ -421,7 +506,7 @@ function Sync-Directory([string]$Source,[string]$Destination,[string]$Label) {
         }
         if (Test-UnsafeSource $Item) { Record-Excluded $Label $Item.FullName 'Reparse, offline or encrypted item'; continue }
         if ($Item.PSIsContainer) {
-            Sync-Directory $Item.FullName (Join-FsPath $Destination $Item.Name) $Label
+            Sync-Directory $Item.FullName (Join-FsPath $Destination $Item.Name) $Label $FilePolicy $Recurse
             continue
         }
         if ($Item.Name -match '(?i)(password|credential|login.?data|logins)[^\\]*\.(csv|tsv|json|txt|xlsx?|zip)$') {
@@ -1335,7 +1420,7 @@ function Add-ManifestIssue([string]$Side,[string]$Path,[string]$Reason) {
     $Manifest.Errors++
     Write-Log WARN "MANIFEST_ERROR Side=$Side Path=$Path Reason=$Reason"
 }
-function Get-ManifestTree([string]$Path,[string]$Relative,[bool]$IsSource,[bool]$InStage) {
+function Get-ManifestTree([string]$Path,[string]$Relative,[bool]$IsSource,[bool]$InStage,[string]$FilePolicy='All',[bool]$Recurse=$true) {
     $Side = if ($IsSource) { 'Source' } else { 'Destination' }
     try {
         $Item = Get-ExistingItem $Path
@@ -1371,13 +1456,15 @@ function Get-ManifestTree([string]$Path,[string]$Relative,[bool]$IsSource,[bool]
             }
         }
         if ($Child.InventoryError) { Add-ManifestIssue $Side $Child.FullName $Child.InventoryError; continue }
+        if ($IsSource -and $Child.PSIsContainer -and -not $Recurse) { continue }
+        if ($IsSource -and -not $Child.PSIsContainer -and -not (Test-CollectionFile $Child.Name $FilePolicy)) { continue }
         if (Test-UnsafeSource $Child) {
             if ($IsSource) { Write-Log INFO "MANIFEST_SOURCE_SKIPPED Path=$($Child.FullName) Reason=ReparseOfflineOrEncrypted" }
             else { Add-ManifestIssue $Side $Child.FullName 'Unsafe destination item; not inventoried.' }
             continue
         }
         if ($Child.PSIsContainer) {
-            Get-ManifestTree $Child.FullName $ChildRelative $IsSource $ChildStage
+            Get-ManifestTree $Child.FullName $ChildRelative $IsSource $ChildStage $FilePolicy $Recurse
             continue
         }
         if ($IsSource -and $Child.Name -match '(?i)(password|credential|login.?data|logins)[^\\]*\.(csv|tsv|json|txt|xlsx?|zip)$') {
@@ -1458,11 +1545,15 @@ function Invoke-FinalManifestValidation {
     $SourceIndex = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     $DestinationIndex = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     $SourceDirs = @{}; $DestinationDirs = @{}
-    foreach ($Profile in $Eligible) {
+    foreach ($Profile in $CollectionProfiles) {
         try { $SafeProfile = Convert-ProfilePath $Profile.LocalPath }
         catch { Add-ManifestIssue 'Source' $Profile.LocalPath $_.Exception.Message; continue }
-        foreach ($Folder in $Targets) {
-            Get-ManifestTree (Join-FsPath $SafeProfile $Folder) (Join-FsPath $Profile.Name $Folder) $true $false
+        foreach ($Spec in @(Get-CollectionSpecs $Profile)) {
+            try {
+                $Source = Get-CollectionSource $SafeProfile $Spec
+                if ($null -eq $Source) { continue }
+                Get-ManifestTree $Source (Join-FsPath $Profile.Name $Spec.Path) $true $false $Spec.FilePolicy $Spec.Recurse
+            } catch { Add-ManifestIssue 'Source' (Join-FsPath $SafeProfile $Spec.Path) $_.Exception.Message }
         }
     }
     # Generated bookmark artifacts are explicit source entries, not raw browser
@@ -1780,35 +1871,58 @@ namespace MME {
         try { $LocalPath = Convert-ProfilePath $LocalPath }
         catch { Record-Issue 'ProfileInventory' $LocalPath $_.Exception.Message; continue }
         if ($Leaf -in @($DestinationManifestName,$BookmarkManifestName)) { Record-Issue 'ProfileInventory' $LocalPath 'Reserved destination manifest name collision'; continue }
-        $Eligible += [pscustomobject]@{Name=$Leaf; LocalPath=$LocalPath; SID=$Sid}
+        $Eligible += [pscustomobject]@{Name=$Leaf; LocalPath=$LocalPath; SID=$Sid; IsPublic=$false}
         Write-Log INFO "PROFILE_INCLUDED Path=$LocalPath SID=$Sid DestinationName=$Leaf"
     }
     $Stats.Profiles = $Eligible.Count
     if (@($Eligible | Group-Object Name | Where-Object Count -gt 1).Count) { throw 'Duplicate destination profile names; no source files copied.' }
     if (-not $Eligible.Count) { throw 'No eligible registered local profiles.' }
+    $CollectionProfiles = @($Eligible)
+    try {
+        if ([string]::IsNullOrWhiteSpace($env:PUBLIC)) { throw 'PUBLIC environment path unavailable.' }
+        $PublicPath = [string]$env:PUBLIC
+        if ($PublicPath -notmatch '^[A-Za-z]:\\[^:]+$' -or $PublicPath -match '(^|\\)\.\.?(\\|$)') { throw 'Unsupported or non-local Public path.' }
+        if ($null -eq (Get-ExistingItem $PublicPath)) {
+            Write-Log INFO "PUBLIC_NOT_PRESENT Path=$PublicPath"
+        } else {
+            $PublicPath = Convert-ProfilePath $PublicPath
+            if (@($Eligible | Where-Object { $_.LocalPath -eq $PublicPath }).Count) { throw 'Public path overlaps an eligible user profile.' }
+            $CollectionProfiles += [pscustomobject]@{Name='Public'; LocalPath=$PublicPath; SID='Shared'; IsPublic=$true}
+            Write-Log INFO "PUBLIC_INCLUDED Path=$PublicPath DestinationName=Public"
+        }
+    } catch { Record-Issue 'PublicInventory' ([string]$env:PUBLIC) $_.Exception.Message }
     $Stage = 'IncrementalSync'
-    Write-Log INFO 'Only default local target paths are considered. Redirected known folders are out of scope. Bookmark-only browser collection follows folder sync; browser password exports are manual only.'
-    foreach ($Profile in $Eligible) {
+    Write-Log INFO 'Only approved default local target paths are considered. Optional absent folders are normal. Selected Office AppData files only; no Outlook profile registry, authentication or OST cache collection. Redirected known folders are out of scope. Bookmark-only browser collection follows folder sync; browser password exports are manual only.'
+    foreach ($Profile in $CollectionProfiles) {
         Write-Log INFO "PROFILE_START Profile=$($Profile.Name) SID=$($Profile.SID) Path=$($Profile.LocalPath)"
         $BeforeProfile = $Stats.Clone()
-        $ChromePath = Join-FsPath $Profile.LocalPath 'AppData\Local\Google\Chrome\User Data'
-        try {
-            # Metadata only: never read browser databases or export passwords.
-            $ChromeItem = Get-ExistingItem $ChromePath
-            if ($null -ne $ChromeItem -and $ChromeItem.PSIsContainer) { $ChromeProfiles++; Write-Log INFO "CHROME Profile=$($Profile.Name) ManualPasswordExportRequired=True" }
-            else { Write-Log INFO "CHROME Profile=$($Profile.Name) StandardProfileDataNotDetected=True" }
-        } catch { Warn "CHROME Profile=$($Profile.Name) DetectionNotVerified Reason=$($_.Exception.Message)" }
+        if (-not $Profile.IsPublic) {
+            $ChromePath = Join-FsPath $Profile.LocalPath 'AppData\Local\Google\Chrome\User Data'
+            try {
+                # Metadata only: never read browser databases or export passwords.
+                $ChromeItem = Get-ExistingItem $ChromePath
+                if ($null -ne $ChromeItem -and $ChromeItem.PSIsContainer) { $ChromeProfiles++; Write-Log INFO "CHROME Profile=$($Profile.Name) ManualPasswordExportRequired=True" }
+                else { Write-Log INFO "CHROME Profile=$($Profile.Name) StandardProfileDataNotDetected=True" }
+            } catch { Warn "CHROME Profile=$($Profile.Name) DetectionNotVerified Reason=$($_.Exception.Message)" }
+        }
         $UserRoot = Join-FsPath $DeviceRoot $Profile.Name
+        $Specs = @(Get-CollectionSpecs $Profile)
         try { Ensure-PrivateDirectory $UserRoot }
-        catch { foreach ($Folder in $Targets) { Record-Issue "$env:COMPUTERNAME\$($Profile.Name)\$Folder" $UserRoot $_.Exception.Message }; Write-Log WARN "PROFILE_SUMMARY Profile=$($Profile.Name) SID=$($Profile.SID) Status=DestinationUnavailable Failed=$($Stats.Failed-$BeforeProfile.Failed)"; continue }
-        foreach ($Folder in $Targets) {
-            $Label = "$env:COMPUTERNAME\$($Profile.Name)\$Folder"
-            $Source = Join-FsPath $Profile.LocalPath $Folder
-            $Destination = Join-FsPath $UserRoot $Folder
+        catch { foreach ($Spec in $Specs) { Record-Issue "$env:COMPUTERNAME\$($Profile.Name)\$($Spec.Path)" $UserRoot $_.Exception.Message }; Write-Log WARN "PROFILE_SUMMARY Profile=$($Profile.Name) SID=$($Profile.SID) Status=DestinationUnavailable Failed=$($Stats.Failed-$BeforeProfile.Failed)"; continue }
+        foreach ($Spec in $Specs) {
+            $Label = "$env:COMPUTERNAME\$($Profile.Name)\$($Spec.Path)"
+            try {
+                $Source = Get-CollectionSource $Profile.LocalPath $Spec
+                if ($null -eq $Source) { Write-Log INFO "OPTIONAL_TARGET_NOT_PRESENT Target=$Label"; continue }
+            } catch { Record-Issue $Label (Join-FsPath $Profile.LocalPath $Spec.Path) $_.Exception.Message; continue }
+            $Destination = Join-FsPath $UserRoot $Spec.Path
             $Stats.Folders++
             $BeforeNew=$Stats.New; $BeforeUpdated=$Stats.Updated; $BeforeLocked=$Stats.Locked; $BeforeCopied=$Stats.Copied; $BeforeSkipped=$Stats.Skipped; $BeforeFailed=$Stats.Failed; $BeforeExcluded=$Stats.Excluded; $BeforeMissing=$Stats.Missing; $BeforeCleanup=$Stats.CleanupFailed
-            Write-Log INFO "TARGET_START Target=$Label Source=$Source Destination=$Destination"
-            Sync-Directory $Source $Destination $Label
+            Write-Log INFO "TARGET_START Target=$Label Source=$Source Destination=$Destination FilePolicy=$($Spec.FilePolicy)"
+            try {
+                Ensure-CollectionParents $UserRoot $Spec
+                Sync-Directory $Source $Destination $Label $Spec.FilePolicy $Spec.Recurse
+            } catch { Record-Issue $Label $Source $_.Exception.Message }
             Write-Log INFO "TARGET_SUMMARY Target=$Label Copied=$($Stats.Copied-$BeforeCopied) New=$($Stats.New-$BeforeNew) Updated=$($Stats.Updated-$BeforeUpdated) Locks=$($Stats.Locked-$BeforeLocked) Unchanged=$($Stats.Skipped-$BeforeSkipped) Failed=$($Stats.Failed-$BeforeFailed) Excluded=$($Stats.Excluded-$BeforeExcluded) Missing=$($Stats.Missing-$BeforeMissing) CleanupFailed=$($Stats.CleanupFailed-$BeforeCleanup)"
         }
         $ProfileStatus = if ($Stats.Failed -gt $BeforeProfile.Failed -or $Stats.CleanupFailed -gt $BeforeProfile.CleanupFailed -or $Stats.Excluded -gt $BeforeProfile.Excluded) { 'Partial' } elseif ($Stats.Missing -gt $BeforeProfile.Missing) { 'CompleteWithMissingFolders' } else { 'Complete' }
